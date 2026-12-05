@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
+import { ApiError } from "@/lib/api";
 import type { ProviderModelsPayload, SettingsPayload } from "@/lib/types";
 import { requestMutationMock, jsonResponse, settingsPayload, renderSettingsView as renderSettingsViewBase, openPopover, installSettingsViewTestHooks } from "@/tests/settings-test-utils";
 
@@ -82,6 +83,19 @@ function autoDynamicProviderPayload(
   };
 }
 
+it("opens the targeted backup preset and focuses its Image input switch", async () => {
+  const { payload, backupPreset } = settingsPayloadWithBackup();
+  payload.model_presets[1] = { ...backupPreset, supports_images: false };
+  requestMutationMock.mockResolvedValue(payload);
+  renderSettingsView({ initialSection: "models", initialSettings: payload, focusTarget: "image-input:backup" });
+
+  const editor = await screen.findByRole("dialog", { name: "backup" });
+  const toggle = within(editor).getByRole("switch", { name: "Image input" });
+  expect(toggle).not.toBeChecked();
+  await waitFor(() => expect(toggle).toHaveFocus());
+  expect(requestMutationMock).not.toHaveBeenCalledWith("settings.model_configuration.update", expect.anything(), expect.anything());
+});
+
 async function togglePresetEditor(name = "primary") {
   const row = await screen.findByTestId(`model-call-order-row-${name}`);
   fireEvent.click(within(row).getAllByRole("button")[0]);
@@ -113,6 +127,15 @@ async function returnToPresetEditor() {
 
 function presetSaveButton() {
   return within(screen.getByTestId("model-preset-editor")).getByRole("button", { name: "Save", hidden: true });
+}
+
+function expectGuardedPresetSave() {
+  const calls = requestMutationMock.mock.calls.length;
+  const save = presetSaveButton();
+  expect(save).toBeEnabled();
+  fireEvent.click(save);
+  expect(save).toHaveAccessibleDescription();
+  expect(requestMutationMock).toHaveBeenCalledTimes(calls);
 }
 
 async function openPresetAdvancedOptions() {
@@ -189,7 +212,7 @@ describe("Settings models", () => {
       { include_usage: false, name: "primary", api: { supported_apis: ["responses"], preferred_api: "responses" } },
       20_000,
     ));
-    await waitFor(() => expect(presetSaveButton()).toBeDisabled());
+    await waitFor(() => expectGuardedPresetSave());
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     await openPresetAdvancedOptions();
     expect(screen.getByLabelText("API connection")).toHaveTextContent("Responses");
@@ -201,14 +224,14 @@ describe("Settings models", () => {
       { include_usage: false, name: "primary", api: { supported_apis: ["responses", "chat_completions"], preferred_api: "responses" } },
       20_000,
     ));
-    await waitFor(() => expect(presetSaveButton()).toBeDisabled());
+    await waitFor(() => expectGuardedPresetSave());
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     await openPresetAdvancedOptions();
     expect(screen.getByRole("switch", { name: "Try Chat Completions if Responses is unsupported" })).toBeChecked();
     await openPopover(screen.getByLabelText("API connection"));
     fireEvent.click(screen.getByRole("option", { name: "Responses" }));
     expect(screen.getByRole("switch", { name: "Try Chat Completions if Responses is unsupported" })).toBeChecked();
-    expect(presetSaveButton()).toBeDisabled();
+    expectGuardedPresetSave();
     await openPopover(screen.getByLabelText("API connection"));
     fireEvent.click(screen.getByRole("option", { name: "Auto" }));
     expect(screen.queryByRole("switch", { name: "Try Chat Completions if Responses is unsupported" })).not.toBeInTheDocument();
@@ -250,11 +273,11 @@ describe("Settings models", () => {
       { include_usage: false, name: "primary", api: { supported_apis: ["anthropic_messages"], preferred_api: "anthropic_messages" } },
       20_000,
     ));
-    await waitFor(() => expect(presetSaveButton()).toBeDisabled());
+    await waitFor(() => expectGuardedPresetSave());
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     await openPresetAdvancedOptions();
     expect(screen.getByLabelText("API connection")).toHaveTextContent("Anthropic Messages");
-    expect(presetSaveButton()).toBeDisabled();
+    expectGuardedPresetSave();
     await openPopover(screen.getByLabelText("API connection"));
     fireEvent.click(screen.getByRole("option", { name: "Responses" }));
     expect(screen.getByRole("switch", { name: "Try Chat Completions if Responses is unsupported" })).not.toBeChecked();
@@ -304,6 +327,31 @@ describe("Settings models", () => {
     ));
   });
 
+  it.each([
+    { model: "gpt-5.6-sol", label: "Off", modeValue: false },
+    { model: "openai-codex/gpt-6.2-sol", label: "Ultrafast", modeValue: "ultrafast" },
+  ])("saves $label for the Codex preset without editing its connection", async ({ model, label, modeValue }) => {
+    const payload = settingsPayload();
+    payload.providers = [{ name: "openai_codex", label: "Codex", configured: true, codex_fast_mode_supported: true,
+      codex_ultrafast_models: ["gpt-6.2-sol"], extra_body: { service_tier: "priority" } }];
+    Object.assign(payload.model_presets[0], {
+      provider: "openai_codex", resolved_provider: "openai_codex", model, codex_fast_mode: null,
+    });
+    requestMutationMock.mockResolvedValue(payload);
+    renderSettingsView({ initialSection: "models", initialSettings: payload });
+    fireEvent.click(await screen.findByRole("button", { name: /primary/i }));
+    const mode = within(screen.getByRole("group", { name: "Fast" }));
+    const fast = mode.getByRole("button", { name: /^Fast$/ });
+    expect(fast).toHaveAttribute("aria-pressed", "true");
+    expect(requestMutationMock).not.toHaveBeenCalled();
+    if (modeValue === false) expect(mode.queryByRole("button", { name: "Ultrafast" })).not.toBeInTheDocument();
+    fireEvent.click(modeValue === false ? fast : mode.getByRole("button", { name: label }));
+    fireEvent.click(presetSaveButton());
+    await waitFor(() => expect(requestMutationMock).toHaveBeenCalledWith(
+      "settings.model_configuration.update", { include_usage: false, name: "primary", codex_fast_mode: modeValue }, 20_000,
+    ));
+  });
+
   it("shows the host's automatic API and discards an older reasoning resolution", async () => {
     const payload = settingsPayload();
     payload.model_api_resolution_supported = true;
@@ -330,7 +378,7 @@ describe("Settings models", () => {
     renderSettingsView({ initialSection: "models" });
     await openPresetAdvancedOptions();
     await waitFor(() => expect(screen.getByLabelText("API connection")).toHaveTextContent("Auto (Chat Completions)"));
-    expect(presetSaveButton()).toBeDisabled();
+    expectGuardedPresetSave();
     await openPopover(screen.getByLabelText("API connection"));
     expect(screen.getByRole("option", { name: "Auto (Chat Completions)" })).toHaveAttribute("aria-selected", "true");
     fireEvent.click(screen.getByRole("option", { name: "Auto (Chat Completions)" }));
@@ -394,7 +442,7 @@ describe("Settings models", () => {
     await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/model-api?"))).toBe(true));
     await act(async () => { await Promise.resolve(); });
     expect(screen.getByLabelText("API connection")).toHaveTextContent(/^Auto$/);
-    expect(presetSaveButton()).toBeDisabled();
+    expectGuardedPresetSave();
   });
 
   it.each([undefined, ["future_api"], ["future_api", "future_api_v2"], "responses"])("hides API controls when host support is unconfirmed (%s)", async (requestAPIs) => {
@@ -423,7 +471,7 @@ describe("Settings models", () => {
     await togglePresetEditor();
     expect(screen.queryByRole("combobox", { name: "API connection" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Advanced options/ })).toHaveAttribute("aria-expanded", "false");
-    expect(presetSaveButton()).toBeDisabled();
+    expectGuardedPresetSave();
     fireEvent.change(screen.getByLabelText("Preset name"), { target: { value: "Renamed" } });
     await returnToPresetEditor();
     fireEvent.click(presetSaveButton());
@@ -447,7 +495,7 @@ describe("Settings models", () => {
     expect(screen.getByText(apiLabel, { exact: true })).toBeVisible();
     expect(screen.queryByRole("combobox", { name: "API connection" })).not.toBeInTheDocument();
     expect(screen.queryByRole("switch")).not.toBeInTheDocument();
-    expect(presetSaveButton()).toBeDisabled();
+    expectGuardedPresetSave();
   });
 
   it.each(["manual", "poll", "direct"])("reauthenticates from the catalog and preserves the preset draft (%s)", async (mode) => {
@@ -606,7 +654,8 @@ describe("Settings models", () => {
   it("maps a server-side name conflict back to the preset name field", async () => {
     const payload = settingsPayload();
     vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
-    requestMutationMock.mockRejectedValueOnce({ status: 409 });
+    let rejectRename!: (reason: unknown) => void;
+    requestMutationMock.mockImplementationOnce(() => new Promise((_, reject) => { rejectRename = reject; }));
 
     renderSettingsView({ initialSection: "models", initialSettings: payload });
     await togglePresetEditor();
@@ -617,9 +666,12 @@ describe("Settings models", () => {
     await returnToPresetEditor();
     fireEvent.click(presetSaveButton());
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "A preset with this name already exists.",
-    );
+    expect(await screen.findByTestId("model-call-order-row-Codex")).toBeInTheDocument();
+    expect(screen.queryByTestId("model-call-order-row-primary")).not.toBeInTheDocument();
+    await act(async () => { rejectRename({ status: 409 }); });
+    expect(await screen.findByRole("alert")).toHaveTextContent("A preset with this name already exists.");
+    expect(screen.getByTestId("model-call-order-row-primary")).toBeInTheDocument();
+    expect(nameInput).toHaveValue("Codex");
     expect(nameInput).toHaveAttribute("aria-invalid", "true");
     expect(nameInput).toHaveFocus();
   });
@@ -696,7 +748,7 @@ describe("Settings models", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     await act(async () => {});
     expect(screen.getByRole("dialog", { name: "Advanced options" })).toContainElement(input);
-    expect(presetSaveButton()).toBeDisabled();
+    expectGuardedPresetSave();
   });
 
   it("saves abbreviated output budgets as integers and keeps an incomplete input unsaved", async () => {
@@ -718,7 +770,7 @@ describe("Settings models", () => {
     await waitFor(() => expect(requestMutationMock).toHaveBeenLastCalledWith(
       "settings.model_configuration.update", expect.objectContaining({ max_tokens: 32000 }), expect.any(Number),
     ));
-    await waitFor(() => expect(presetSaveButton()).toBeDisabled());
+    await waitFor(() => expectGuardedPresetSave());
     fireEvent.click(screen.getByRole("button", { name: /Advanced options/ }));
     input = screen.getByRole("textbox", { name: "Max output tokens" });
     expect(input).toHaveValue("32k");
@@ -726,7 +778,7 @@ describe("Settings models", () => {
     vi.useFakeTimers();
     fireEvent.change(input, { target: { value: "" } });
     expect(input).toHaveAttribute("aria-invalid", "true");
-    expect(presetSaveButton()).toBeDisabled();
+    expectGuardedPresetSave();
     await act(() => vi.advanceTimersByTimeAsync(750));
     vi.useRealTimers();
     expect(requestMutationMock).not.toHaveBeenCalled();
@@ -802,12 +854,12 @@ describe("Settings models", () => {
   it.each([true, false])("closes the preset editor only after deletion succeeds (success: %s)", async (success) => {
     const { payload } = settingsPayloadWithBackup();
     vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
-    if (success) requestMutationMock.mockResolvedValueOnce({
-      ...payload,
-      model_presets: payload.model_presets.filter((preset) => preset.name !== "backup"),
-      model_call_order: ["primary"],
-    });
-    else requestMutationMock.mockRejectedValueOnce(new Error("Delete failed"));
+    let finishDelete!: (value: SettingsPayload) => void;
+    let failDelete!: (error: Error) => void;
+    requestMutationMock.mockImplementationOnce(() => new Promise<SettingsPayload>((resolve, reject) => {
+      finishDelete = resolve;
+      failDelete = reject;
+    }));
     renderSettingsView({ initialSection: "models", initialSettings: payload });
     fireEvent.click(within(screen.getByTestId("model-call-order-row-backup")).getByRole("button", { name: "Configure" }));
     fireEvent.click(within(screen.getByTestId("model-preset-editor")).getByRole("button", { name: "Delete" }));
@@ -816,11 +868,25 @@ describe("Settings models", () => {
     await waitFor(() => expect(requestMutationMock).toHaveBeenCalledWith(
       "settings.model_configuration.delete", { name: "backup" }, 20_000,
     ));
+    expect(screen.queryByTestId("model-call-order-row-backup")).not.toBeInTheDocument();
+    expect(within(confirmation).getByRole("button", { name: /Deleting/ })).toBeDisabled();
+    fireEvent.keyDown(confirmation, { key: "Escape" });
+    expect(confirmation).toBeVisible();
+    fireEvent.pointerDown(confirmation.closest("[data-dialog-backdrop]")!);
+    expect(confirmation).toBeVisible();
     if (success) {
+      await act(async () => finishDelete({
+        ...payload,
+        model_presets: payload.model_presets.filter((preset) => preset.name !== "backup"),
+        model_call_order: ["primary"],
+      }));
       await waitFor(() => expect(screen.queryByTestId("model-preset-editor")).not.toBeInTheDocument());
       expect(screen.queryByTestId("model-call-order-row-backup")).not.toBeInTheDocument();
     } else {
-      await waitFor(() => expect(within(confirmation).getByRole("button", { name: "Delete" })).toBeEnabled());
+      await act(async () => failDelete(new Error("Delete failed")));
+      expect(await within(confirmation).findByRole("alert")).toHaveTextContent("Delete failed");
+      expect(screen.getByTestId("model-call-order-row-backup")).toBeInTheDocument();
+      expect(within(confirmation).getByRole("button", { name: "Delete" })).toBeEnabled();
       expect(screen.getByTestId("model-preset-editor")).toBeInTheDocument();
     }
   });
@@ -961,7 +1027,7 @@ describe("Settings models", () => {
     fireEvent.click(within(screen.getByTestId("model-call-order-row-primary")).getByRole("button", { name: "Configure" }));
     fireEvent.click(screen.getByRole("button", { name: /Advanced options/ }));
     expect(screen.getByLabelText("Temperature")).toHaveValue(0.4);
-    expect(presetSaveButton()).toBeDisabled();
+    expectGuardedPresetSave();
   });
 
   it("allows the next switch click when a drag ends without a click event", async () => {
@@ -1073,7 +1139,7 @@ describe("Settings models", () => {
     );
   });
 
-  it("restores the model call order when immediate persistence fails", async () => {
+  it("restores the model call order and announces a transient save failure", async () => {
     const { payload } = settingsPayloadWithBackup();
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -1087,7 +1153,7 @@ describe("Settings models", () => {
       return { ok: false, status: 404, json: async () => ({}) } as Response;
     });
     vi.stubGlobal("fetch", fetchMock);
-    requestMutationMock.mockRejectedValueOnce(new Error("Order update failed"));
+    requestMutationMock.mockRejectedValueOnce(new ApiError(503, "WebUI connection is not open"));
 
     renderSettingsView({ initialSection: "models", initialSettings: payload });
 
@@ -1103,7 +1169,7 @@ describe("Settings models", () => {
       key: "ArrowUp",
     });
 
-    expect(await screen.findByText("Order update failed")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not update agent settings");
     expect(
       screen
         .getAllByTestId(/^model-call-order-row-/)
@@ -1222,7 +1288,8 @@ describe("Settings models", () => {
       return { ok: false, status: 404, json: async () => ({}) } as Response;
     });
     vi.stubGlobal("fetch", fetchMock);
-    requestMutationMock.mockResolvedValueOnce(createdPayload);
+    let ackCreate!: (payload: SettingsPayload) => void;
+    requestMutationMock.mockImplementationOnce(() => new Promise(resolve => { ackCreate = resolve; }));
     if (!optimized) requestMutationMock.mockResolvedValueOnce(orderedPayload);
 
     renderSettingsView({ initialSection: "models", initialSettings: payload, onSettingsChange,
@@ -1238,7 +1305,7 @@ describe("Settings models", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "New preset" }));
     expect(screen.getByRole("dialog", { name: "New preset" })).toBeInTheDocument();
-    expect(presetSaveButton()).toBeDisabled();
+    expectGuardedPresetSave();
     fireEvent.change(screen.getByRole("textbox", { name: "Preset name" }), {
       target: { value: "Writer" },
     });
@@ -1252,6 +1319,10 @@ describe("Settings models", () => {
     const saveButton = presetSaveButton();
     expect(saveButton).toBeEnabled();
     fireEvent.click(saveButton);
+    const projected = await screen.findByTestId("model-call-order-row-Writer");
+    expect(within(projected).getByText("openai/gpt-4o-mini")).toBeInTheDocument();
+    expect(onSettingsChange.mock.calls.at(-1)?.[0]?.model_call_order ?? []).not.toContain("Writer");
+    await act(async () => { ackCreate(createdPayload); });
 
     await waitFor(() => {
       expect(requestMutationMock).toHaveBeenCalledWith(
@@ -2122,6 +2193,40 @@ describe("Settings models", () => {
     fireEvent.click(presetSaveButton());
     await waitFor(() => expect(requestMutationMock).toHaveBeenCalledWith(
       "settings.model_configuration.create", expect.objectContaining({ context_window_tokens: manual ? 256000 : context ?? 200000 }), expect.any(Number),
+    ));
+  });
+
+  it.each([
+    { manual: undefined, expected: 4096 },
+    { manual: "2k", expected: 2000 },
+  ])("respects the model output limit for a new preset and preserves manual edits", async ({ manual, expected }) => {
+    const payload = settingsPayload();
+    payload.model_presets[0].provider = "aimlapi_gateway";
+    payload.agent.max_tokens = 8192;
+    payload.providers = [{ name: "aimlapi_gateway", label: "AI/ML API", configured: true }];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/settings") return new Promise<Response>(() => {});
+      if (url.includes("/provider-models?")) return jsonResponse({
+        provider: "aimlapi_gateway", status: "available", catalog_kind: "official",
+        models: [{ id: "catalog-model", context_window: 8192, max_output_tokens: 4096 }], model_count: 1,
+      });
+      return jsonResponse(payload);
+    }));
+    requestMutationMock.mockResolvedValue(payload);
+    renderSettingsView({ initialSection: "models", initialSettings: payload });
+    fireEvent.click(screen.getByRole("button", { name: "New preset" }));
+    if (manual) {
+      fireEvent.click(screen.getByRole("button", { name: /Advanced options/ }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Max output tokens" }), { target: { value: manual } });
+      await returnToPresetEditor();
+    }
+    const modelSearch = await openModelPicker();
+    fireEvent.change(modelSearch, { target: { value: "catalog" } });
+    fireEvent.click(await screen.findByRole("option", { name: /catalog-model/ }));
+    fireEvent.click(presetSaveButton());
+    await waitFor(() => expect(requestMutationMock).toHaveBeenCalledWith(
+      "settings.model_configuration.create", expect.objectContaining({ context_window_tokens: 8192, max_tokens: expected }), expect.any(Number),
     ));
   });
 

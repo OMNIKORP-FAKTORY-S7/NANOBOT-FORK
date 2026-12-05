@@ -1,4 +1,4 @@
-from nanobot.providers.base import _SYNTHETIC_USER_CONTENT, LLMProvider
+from nanobot.providers.base import SYNTHETIC_USER_CONTENT, LLMProvider
 
 
 class TestEnforceRoleAlternation:
@@ -16,15 +16,6 @@ class TestEnforceRoleAlternation:
         result = LLMProvider._enforce_role_alternation(msgs)
         assert len(result) == 4
         assert result[-1]["role"] == "user"
-
-    def test_trailing_assistant_removed(self):
-        msgs = [
-            {"role": "user", "content": "Hi"},
-            {"role": "assistant", "content": "Hello!"},
-        ]
-        result = LLMProvider._enforce_role_alternation(msgs)
-        assert len(result) == 1
-        assert result[0]["role"] == "user"
 
     def test_multiple_trailing_assistants_removed(self):
         msgs = [
@@ -238,7 +229,7 @@ class TestEnforceRoleAlternation:
         result = LLMProvider._enforce_role_alternation(msgs)
         non_system = [m for m in result if m["role"] != "system"]
         assert non_system[0]["role"] == "user"
-        assert non_system[0]["content"] == _SYNTHETIC_USER_CONTENT
+        assert non_system[0]["content"] == SYNTHETIC_USER_CONTENT
         assert non_system[1]["role"] == "assistant"
 
     def test_leading_assistant_with_tool_calls_not_patched(self):

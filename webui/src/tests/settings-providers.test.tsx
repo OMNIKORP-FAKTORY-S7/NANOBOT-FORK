@@ -70,7 +70,7 @@ describe("Settings providers", () => {
     await user.keyboard("{Enter}");
     const picker = screen.getByRole("combobox", { name: "OpenAI" });
     await user.click(picker);
-    await user.click(screen.getByRole("option", { name: "Configure OpenAI…" }));
+    await user.click(screen.getByRole("option", { name: "Configure OpenAI" }));
     fireEvent.change(screen.getByLabelText("API URL"), {
       target: { value: "https://gateway.example/v1" },
     });
@@ -83,7 +83,7 @@ describe("Settings providers", () => {
     expect(picker).toHaveFocus();
     expect(requestMutationMock).toHaveBeenCalledTimes(save ? 1 : 0);
     await user.click(picker);
-    await user.click(screen.getByRole("option", { name: "Configure OpenAI…" }));
+    await user.click(screen.getByRole("option", { name: "Configure OpenAI" }));
     expect(screen.getByLabelText("API URL")).toHaveValue(
       save ? "https://gateway.example/v1" : "https://api.openai.com/v1",
     );
@@ -105,7 +105,7 @@ describe("Settings providers", () => {
     await user.type(screen.getByRole("textbox", { name: "Preset name" }), "OAuth draft");
     const picker = screen.getByRole("combobox", { name: "OpenAI Codex" });
     await user.click(picker);
-    await user.click(screen.getByRole("option", { name: "Configure OpenAI Codex…" }));
+    await user.click(screen.getByRole("option", { name: "Configure OpenAI Codex" }));
     await user.click(screen.getByRole("button", { name: "Sign out" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: "Close" }));
@@ -191,7 +191,7 @@ describe("Settings providers", () => {
     await waitFor(() => expect(search).toHaveFocus());
     expect(within(dialog).queryByRole("option", { name: "DeepSeek" })).not.toBeInTheDocument();
     await user.type(search, "火山");
-    expect(within(dialog).getAllByRole("option")).toHaveLength(2);
+    await waitFor(() => expect(within(dialog).getAllByRole("option")).toHaveLength(2));
     await user.keyboard("{ArrowDown}{Enter}");
     expect(screen.getByRole("dialog", { name: "VolcEngine Coding Plan" })).toBe(dialog);
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
@@ -211,7 +211,15 @@ describe("Settings providers", () => {
     renderProviderManager({ initialSection: "models", initialSettings: settingsPayload() });
     await user.click(screen.getByRole("button", { name: "Add provider" }));
     await user.type(screen.getByRole("combobox"), "does-not-exist");
-    expect(screen.getByRole("status")).toHaveTextContent("No providers match this search.");
+    expect(await screen.findByText("No providers match this search")).toBeVisible();
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Results: 0"));
+    const clearButtons = screen.getAllByRole("button", { name: "Clear search" });
+    expect(clearButtons).toHaveLength(1);
+    await user.click(clearButtons[0]);
+    expect(screen.getByRole("combobox")).toHaveValue("");
+    expect(screen.getByRole("combobox")).toHaveFocus();
+    await user.type(screen.getByRole("combobox"), "does-not-exist");
+    expect(await screen.findByText("No providers match this search")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Custom" }));
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
     await user.type(screen.getByPlaceholderText("My model provider"), "Unsaved gateway");
@@ -240,21 +248,22 @@ describe("Settings providers", () => {
   it("adds a built-in provider only after saving and returns focus to its management row", async () => {
     const user = userEvent.setup();
     const payload = settingsPayload();
-    payload.providers = [{ name: "moonshot", label: "Moonshot", configured: false }];
+    payload.providers = [{ name: "aimlapi_gateway", label: "aimlapi.com", configured: false }];
     requestMutationMock.mockResolvedValueOnce({
       ...payload, providers: [{ ...payload.providers[0], configured: true, api_key_hint: "configured" }],
     });
     renderProviderManager({ initialSection: "models", initialSettings: payload });
     const trigger = screen.getByRole("button", { name: "Add provider" });
     await user.click(trigger);
-    await user.click(screen.getByRole("option", { name: "Moonshot" }));
+    await user.type(screen.getByRole("combobox", { name: "Search providers" }), "AI/ML API");
+    await user.click(screen.getByRole("option", { name: "aimlapi.com" }));
     await user.type(screen.getByPlaceholderText("Enter API key"), "test-key");
     await user.click(screen.getByRole("button", { name: "Add provider" }));
     await waitFor(() => expect(screen.getByRole("dialog", { name: "Manage providers" })).toBeVisible());
-    expect(screen.getByRole("button", { name: "Moonshot" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Moonshot" })).toHaveFocus();
+    expect(screen.getByRole("button", { name: "aimlapi.com" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "aimlapi.com" })).toHaveFocus();
     await user.click(screen.getByRole("button", { name: "Add provider" }));
-    expect(screen.queryByRole("option", { name: "Moonshot" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "aimlapi.com" })).not.toBeInTheDocument();
   });
 
   it.each([false, true])("retains the add-provider draft after a failed save (custom: %s)", async (custom) => {
@@ -272,7 +281,13 @@ describe("Settings providers", () => {
       await user.type(screen.getByPlaceholderText("My model provider"), "Company gateway");
       await user.type(screen.getByPlaceholderText("https://api.example.com/v1"), "https://gateway.example/v1");
     }
-    await user.type(screen.getByPlaceholderText("Enter API key"), "test-key");
+    const key = within(dialog).getByPlaceholderText("Enter API key");
+    await user.type(key, "test-key");
+    expect(key).toHaveFocus();
+    expect(key).toHaveAttribute("type", "password");
+    await user.click(within(dialog).getByRole("button", { name: "Show API key" }));
+    expect(key).toHaveAttribute("type", "text");
+    expect(key).toHaveValue("test-key");
     await user.click(screen.getByRole("button", { name: "Add provider" }));
     await waitFor(() => expect(requestMutationMock).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(within(dialog).getByRole("button", { name: "Add provider" })).toBeEnabled());
@@ -566,7 +581,7 @@ describe("Settings providers", () => {
 
     await chooseProviderToConfigure("OpenAI Codex");
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
-    const dialog = (await screen.findByText("Finish signing in using your browser. If nanobot does not connect automatically, copy the full URL from the localhost page’s address bar—even if the page cannot load—paste it below, then select “Finish sign-in”.")).closest('[role="dialog"]') as HTMLElement;
+    const dialog = (await screen.findByText("Finish signing in using your browser. If nanobot does not connect automatically, copy the full localhost URL from the address bar, even if the page did not load. Paste it below and select “Finish sign-in”.")).closest('[role="dialog"]') as HTMLElement;
 
     expect(requestMutationMock).toHaveBeenCalledWith(
       "settings.provider.oauth_login",
@@ -576,10 +591,10 @@ describe("Settings providers", () => {
     expect(openMock).not.toHaveBeenCalled();
     expect(
       within(dialog).getByText(
-        "Finish signing in using your browser. If nanobot does not connect automatically, copy the full URL from the localhost page’s address bar—even if the page cannot load—paste it below, then select “Finish sign-in”.",
+        "Finish signing in using your browser. If nanobot does not connect automatically, copy the full localhost URL from the address bar, even if the page did not load. Paste it below and select “Finish sign-in”.",
       ),
     ).toBeInTheDocument();
-    expect(within(dialog).getByText("Waiting for sign-in to finish…")).toBeInTheDocument();
+    expect(within(dialog).getByText("Waiting for sign-in to finish")).toBeInTheDocument();
 
     expect(
       await screen.findByText("Signed in", {}, { timeout: 2500 }),
@@ -666,12 +681,12 @@ describe("Settings providers", () => {
       ).toBeInTheDocument();
 
       fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
-      const dialog = (await screen.findByText("Open ChatGPT in this browser and finish signing in. On the localhost page, copy the full URL from the address bar—even if the page cannot load—paste it below, then select “Finish sign-in”.")).closest('[role="dialog"]') as HTMLElement;
+      const dialog = (await screen.findByText("Open ChatGPT in this browser and finish signing in. Copy the full localhost URL from the address bar, even if the page did not load. Paste it below and select “Finish sign-in”.")).closest('[role="dialog"]') as HTMLElement;
 
       expect(openMock).not.toHaveBeenCalled();
       expect(
         within(dialog).getByText(
-          "Open ChatGPT in this browser and finish signing in. On the localhost page, copy the full URL from the address bar—even if the page cannot load—paste it below, then select “Finish sign-in”.",
+          "Open ChatGPT in this browser and finish signing in. Copy the full localhost URL from the address bar, even if the page did not load. Paste it below and select “Finish sign-in”.",
         ),
       ).toBeInTheDocument();
       expect(within(dialog).getByText("Paste the callback URL to continue.")).toBeInTheDocument();
@@ -945,7 +960,7 @@ describe("Settings providers", () => {
     await waitFor(() => expect(screen.getByRole("dialog", { name: "Manage providers" })).toBeVisible());
 
     fireEvent.click(screen.getByRole("button", { name: "OpenAI Codex" }));
-    fireEvent.click(screen.getByRole("switch", { name: "Fast mode" }));
+    fireEvent.click(screen.getByRole("switch", { name: "Fast" }));
     fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
     await waitFor(() => expect(requestMutationMock).toHaveBeenCalledWith(
       "settings.provider.update",

@@ -319,7 +319,6 @@ set_config_path(profile / 'config data' / 'config.json')
 config = Config.model_validate({'agents': {'defaults': {'workspace': str(profile / 'workspace'),
     'dream': {'enabled': False}}}, 'gateway': {'host': '127.0.0.1', 'port': port,
     'heartbeat': {'enabled': False}}})
-gateway_runtime.warmup_token_encoding = lambda: None
 with installation_access():
     gateway_runtime._run_gateway(config, webui_static_dist=False, unconfigured_provider_error='No provider for lifecycle test')
 """
@@ -351,7 +350,8 @@ with installation_access():
         assert len(observed) == 1 and observed[0].state == "running"
         assert observed[0].receipt.home == str(profile)
         assert observed[0].receipt.config == str(profile / "config data/config.json")
-        assert observed[0].receipt.data_dir == str(profile / "config data")
+        assert observed[0].receipt.data_dir == str(profile)
+        assert observed[0].receipt.state_path == str(profile / "run" / "gateway.json")
         assert observed[0].receipt.workspace == str(profile / "workspace")
         assert observed[0].receipt.pid == process.pid
         process.send_signal(signal.SIGTERM)
@@ -397,8 +397,6 @@ def test_recorded_launch_restarts_same_actual_gateway(private_home, tmp_path, mo
     source_root = str(Path(__file__).resolve().parents[1])
     bootstrap = (
         f"import sys; sys.path.insert(0, {source_root!r})\n"
-        "from nanobot.cli import gateway_runtime\n"
-        "gateway_runtime.warmup_token_encoding = lambda: None\n"
         "from nanobot.cli.entry import main\nmain()\n"
     )
     processes = []

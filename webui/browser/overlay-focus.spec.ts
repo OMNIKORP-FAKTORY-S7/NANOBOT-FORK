@@ -53,6 +53,30 @@ test("model picker keyboard Escape returns visible focus to its trigger", async 
   expect(await trigger.evaluate((node) => node.matches(":focus-visible"))).toBe(true);
 });
 
+test("the model picker enters from the trigger after flipping below it", async () => {
+  await page.setViewportSize({ width: 390, height: 720 });
+  const trigger = page.getByRole("button", { name: "First model", exact: true });
+  // Leave no room above the trigger so the preferred top placement must flip.
+  await trigger.evaluate(node => Object.assign(node.style, { position: "fixed", top: "4px" }));
+  await page.evaluate(() => {
+    document.addEventListener("animationstart", event => {
+      const node = event.target;
+      if (!(node instanceof HTMLElement) || node.getAttribute("role") !== "dialog") return;
+      const entry = node.getAnimations().find(animation => animation instanceof CSSAnimation);
+      if (!entry) return;
+      entry.pause();
+      entry.currentTime = 0;
+    });
+  });
+  await trigger.click();
+  const picker = page.getByRole("dialog");
+  await expect(picker).toHaveAttribute("data-side", "bottom");
+  await expect.poll(() => picker.evaluate(node => {
+    const transform = getComputedStyle(node).transform;
+    return transform === "none" ? 0 : new DOMMatrixReadOnly(transform).m42;
+  })).toBeLessThan(0);
+});
+
 test("model picker management handoff keeps focus in the new dialog", async () => {
   await page.getByRole("button", { name: "First model", exact: true }).click();
   await settleClose(() => page.getByRole("button", { name: "Manage presets" }).click());
@@ -70,7 +94,7 @@ test("prompt search shortcut Escape restores the editing field", async () => {
   await expect(composer).toBeFocused();
 });
 
-for (const name of ["First model", "Session details", "This reply switched to a fallback model, answered by Fallback model."]) {
+for (const name of ["First model", "Automations for this chat", "This reply switched to a fallback model, answered by Fallback model."]) {
   test(`pointer-open / Escape restores the interrupted editor: ${name}`, async () => {
     const composer = page.getByRole("textbox", { name: "Composer draft" });
     const trigger = page.getByRole("button", { name, exact: true });
@@ -157,7 +181,19 @@ test("prompt search button Escape returns to its keyboard trigger", async () => 
   await expect(trigger).toBeFocused();
   await page.keyboard.press("Space");
   const dialog = page.getByRole("dialog");
-  await expect(page.getByRole("textbox", { name: "Search messages" })).toBeFocused();
+  const input = dialog.getByRole("textbox", { name: "Search messages" });
+  await expect(input).toBeFocused();
+  await expect(input).toHaveAttribute("placeholder", "Search messages");
+  await input.fill("budget");
+  const row = dialog.locator(".session-search-input");
+  await expect(row).toHaveText("");
+  const [field, icon] = await Promise.all([input.boundingBox(), row.locator("svg").first().boundingBox()]);
+  expect(Math.abs((field!.y + field!.height / 2) - (icon!.y + icon!.height / 2))).toBeLessThan(1);
+  await expect(row.getByRole("button", { name: "Clear search" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Close", exact: true })).toHaveCount(0);
+  await input.press("Tab");
+  await expect(dialog.getByRole("button", { name: "Clear search", exact: true })).toHaveCount(1);
+  await expect(row.getByRole("button", { name: "Clear search" })).toBeFocused();
   await dialog.evaluate(async (node) => { await Promise.all(node.getAnimations().map((animation) => animation.finished)); });
   await settleClose(() => page.keyboard.press("Escape"));
   await expect(trigger).toBeFocused();

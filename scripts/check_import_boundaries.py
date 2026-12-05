@@ -112,7 +112,18 @@ IMPORT_RULES = (
     ImportRule(
         "security-primitives",
         ("nanobot.security",),
+        (*_ADAPTERS, "nanobot.agent", "nanobot.execution", "nanobot.session"),
+    ),
+    ImportRule(
+        "resource-execution",
+        ("nanobot.execution",),
         (*_ADAPTERS, "nanobot.agent", "nanobot.session"),
+    ),
+    ImportRule(
+        "file-tool-execution",
+        ("nanobot.agent.tools.filesystem", "nanobot.agent.tools.apply_patch",
+         "nanobot.agent.tools.search", "nanobot.utils.file_edit_events"),
+        ("nanobot.security", "nanobot.agent.tools.path_utils", "os", "shutil", "glob"),
     ),
     ImportRule(
         "websocket-transport",
@@ -222,8 +233,7 @@ class ImportCollector(ast.NodeVisitor):
                         self.builtin_import_calls.add(binding)
 
     def _add(self, target: str, line: int) -> None:
-        if _within(target, "nanobot"):
-            self.edges.append(ImportEdge(target, line, self.type_only))
+        self.edges.append(ImportEdge(target, line, self.type_only))
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:

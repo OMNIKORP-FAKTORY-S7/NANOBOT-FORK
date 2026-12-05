@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 
@@ -160,6 +160,41 @@ async function flushStreamFrame() {
 }
 
 describe("useNanobotStream", () => {
+  it("refreshes an edited transcript without losing live replies received before the read completes", async () => {
+    const { client, receive } = createStreamClient();
+    const cache = new ThreadMessageCache(() => false);
+    const chat_id = "edited";
+    const page = { before_cursor: "earlier", has_more_before: true, user_message_offset: 4 };
+    const thread = (id: string, text: string) => ({ schemaVersion: 3, projection: "events", page,
+      events: [{ event: "user_message", chat_id, turn_id: id, starts_turn: true, turn_seq: 1, text }] });
+    let resolveRead!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { resolveRead = resolve; });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json(thread("old", "Original"))).mockReturnValue(pending));
+    const wrapper = ({ children }: { children: ReactNode }) => <ClientProvider client={client} token="tok">{children}</ClientProvider>;
+    const first = renderHook(() => useNanobotStream(chat_id, EMPTY_MESSAGES, false,
+      undefined, undefined, [], { key: `websocket:${chat_id}`, cache }), { wrapper });
+    try {
+      await waitFor(() => expect(first.result.current.messages.map(row => row.content)).toEqual(["Original"]));
+      act(() => {
+        receive({ event: "delta", chat_id, turn_id: "old", stream_id: "old-answer", turn_seq: 2, text: "Discarded pending output" });
+        receive({ event: "history_invalidated", chat_id });
+        receive({ event: "delta", chat_id, turn_id: "new", stream_id: "new-answer", turn_seq: 2, text: "New reply" });
+      });
+      await flushStreamFrame();
+      expect(first.result.current.messages.map(row => row.content)).toEqual(["New reply"]);
+      act(() => {
+        receive({ event: "user_message", chat_id, turn_id: "followup", starts_turn: true, turn_seq: 1, text: "Next question" });
+        receive({ event: "delta", chat_id, turn_id: "followup", stream_id: "next", turn_seq: 2, text: "Next reply" });
+      });
+      await act(async () => resolveRead(Response.json(thread("new", "Edited"))));
+      const expected = ["Edited", "New reply", "Next question", "Next reply"];
+      expect(first.result.current.messages.map(row => row.content)).toEqual(expected);
+      expect(first.result.current.history).toMatchObject({ beforeCursor: "earlier", userMessageOffset: 4 });
+      first.unmount();
+      expect(cache.get(chat_id)?.projection.messages.map(row => row.content)).toEqual(expected);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("updates the command source on exec results, not on streamed text, and scopes it to the chat", async () => {
     const fake = fakeClient();
     const initial: UIMessage[] = Array.from({ length: 500 }, (_, index) => ({
@@ -2564,6 +2599,57 @@ describe("useNanobotStream", () => {
     ]);
   });
 
+  it("ends the live waiting hint only when a request starts for that input", () => {
+    const fake = fakeClient();
+    const chat = "chat-processing";
+    const { result } = renderHook(() => useNanobotStream(chat, EMPTY_MESSAGES), { wrapper: wrap(fake.client) });
+    const peerInput = (id: string, waiting = false) => fake.emit(chat, {
+      event: "user_message", chat_id: chat, turn_id: id, input_id: `user:${id}`,
+      starts_turn: !waiting, text: "identical prompt", ...(waiting ? { waiting_for_model: true } : {}),
+    });
+    let sequence = 0;
+    const request = (id: string, phase: "started" | "completed" = "started") => fake.emit(chat, {
+      event: "model_request", chat_id: chat, turn_id: "first", request_id: id, run_id: "run",
+      sequence: ++sequence, phase, response_input_ids: [`user:${id}`],
+    });
+    const state = (id: string) => result.current.messages.find((row) => row.inputId === `user:${id}`)?.processingStatus;
+    act(() => {
+      peerInput("first");
+      peerInput("followup", true);
+      request("first");
+      request("first", "completed");
+    });
+    expect(state("first")).toBeUndefined();
+    expect(state("followup")).toBe("pending");
+    act(() => request("followup"));
+    expect(state("followup")).toBe("consumed");
+
+    act(() => {
+      request("late-echo");
+      peerInput("late-echo", true);
+    });
+    expect(state("late-echo")).toBeUndefined();
+  });
+
+  it.each(["stop", "cancelled by another tab", "disconnect"])("keeps the waiting hint until cancellation or disconnect (%s)", (event) => {
+    const fake = fakeClient();
+    const chat = "chat-processing";
+    const { result } = renderHook(() => useNanobotStream(chat, EMPTY_MESSAGES), { wrapper: wrap(fake.client) });
+    let turnId = "";
+    act(() => { turnId = result.current.send("follow-up")!.turnId; });
+    act(() => fake.emit(chat, {
+      event: "message_accepted", chat_id: chat, turn_id: turnId, active_turn_id: "active", waiting_for_model: true,
+    }));
+    expect(result.current.messages[0]).toMatchObject({ processingStatus: "pending", deliveryStatus: "accepted" });
+    act(() => {
+      if (event === "stop") result.current.stop();
+      else if (event === "disconnect") fake.emitStatus("reconnecting");
+      else fake.emit(chat, { event: "turn_end", chat_id: chat, turn_id: "active", outcome: "cancelled" });
+    });
+    expect(result.current.messages[0]).toMatchObject({ content: "follow-up", deliveryStatus: "accepted" });
+    expect(result.current.messages[0].processingStatus).toBe(event === "stop" ? "pending" : undefined);
+  });
+
   it("projects a user turn submitted from another attached client exactly once", () => {
     const fake = fakeClient();
     const { result } = renderHook(
@@ -3105,7 +3191,7 @@ describe("useNanobotStream", () => {
     ]);
   });
 
-  it("suppresses redundant stream confirmation after assistant media", () => {
+  it("keeps a streamed confirmation as a separate answer after assistant media", () => {
     const fake = fakeClient();
     const { result } = renderHook(() => useNanobotStream("chat-img-result", EMPTY_MESSAGES), {
       wrapper: wrap(fake.client),
@@ -3117,12 +3203,6 @@ describe("useNanobotStream", () => {
         chat_id: "chat-img-result",
         text: "image ready",
         media_urls: [{ url: "/api/media/sig/image", name: "generated.png" }],
-      });
-      fake.emit("chat-img-result", {
-        event: "message",
-        chat_id: "chat-img-result",
-        text: "message()",
-        kind: "tool_hint",
       });
       fake.emit("chat-img-result", {
         event: "delta",
@@ -3139,8 +3219,7 @@ describe("useNanobotStream", () => {
       });
     });
 
-    expect(result.current.messages).toHaveLength(1);
-    expect(result.current.messages[0].content).toBe("image ready");
+    expect(result.current.messages.map((row) => row.content)).toEqual(["image ready", "发送成功"]);
     expect(result.current.messages[0].media).toHaveLength(1);
   });
 
@@ -3161,7 +3240,13 @@ describe("useNanobotStream", () => {
     });
 
     expect(fake.client.sendMessage).toHaveBeenLastCalledWith("chat-stop", "/stop");
-    expect(fake.client.finishRunLocally).toHaveBeenCalledWith("chat-stop");
+    expect(result.current.stopPending).toBe(true);
+    expect(result.current.isStreaming).toBe(true);
+    act(() => result.current.stop());
+    expect(fake.client.sendMessage.mock.calls.filter(([, content]) => content === "/stop")).toHaveLength(1);
+    const turnId = result.current.messages[0].turnId!;
+    act(() => fake.emit("chat-stop", { event: "turn_end", chat_id: "chat-stop", turn_id: turnId, outcome: "cancelled" }));
+    expect(result.current.stopPending).toBe(false);
     expect(result.current.isStreaming).toBe(false);
     expect(result.current.messages).toHaveLength(1);
     expect(result.current.messages[0].content).toBe("long task");
@@ -3346,6 +3431,43 @@ describe("useNanobotStream", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keeps streaming when a deferred Dream reply arrives after its command has ended", async () => {
+    const fake = fakeClient();
+    const chatId = "chat-dream";
+    const { result } = renderHook(() => useNanobotStream(chatId, EMPTY_MESSAGES), {
+      wrapper: wrap(fake.client),
+    });
+
+    act(() => { result.current.send("/dream", undefined, { sideChannel: true }); });
+    const dreamTurnId = fake.client.sendMessage.mock.calls.at(-1)![3]?.turnId;
+    act(() => {
+      fake.emit(chatId, { event: "message", chat_id: chatId, text: "Dreaming...",
+        turn_id: dreamTurnId, turn_seq: 1, side_channel: true });
+      fake.emit(chatId, { event: "turn_end", chat_id: chatId, turn_id: dreamTurnId, turn_seq: 2 });
+    });
+    act(() => { result.current.send("write normally"); });
+    const answerTurnId = fake.client.sendMessage.mock.calls.at(-1)![3]?.turnId;
+    act(() => {
+      fake.emit(chatId, { event: "delta", chat_id: chatId, text: "First half",
+        turn_id: answerTurnId, turn_seq: 1, stream_id: "answer-1" });
+    });
+    await flushStreamFrame();
+    const answerId = result.current.messages.find((message) => message.content === "First half")?.id;
+    expect(answerId).toBeDefined();
+
+    act(() => {
+      fake.emit(chatId, { event: "message", chat_id: chatId, text: "Dream completed.",
+        turn_id: "command-result:completion", turn_seq: 1, side_channel: true });
+      fake.emit(chatId, { event: "delta", chat_id: chatId, text: " and second half",
+        turn_id: answerTurnId, turn_seq: 2, stream_id: "answer-1" });
+    });
+    await flushStreamFrame();
+
+    expect(result.current.messages.find((message) => message.id === answerId)?.content)
+      .toBe("First half and second half");
+    expect(result.current.messages.map((message) => message.content)).toContain("Dream completed.");
   });
 
   it("keeps guided output in place while the active turn resumes", async () => {
@@ -3942,9 +4064,11 @@ it("projects active model usage without ending the turn and ignores late usage a
   expect(result.current.isStreaming).toBe(true);
   expect(composerUsageSnapshots(result.current.messages, result.current.modelRequests).at(-1)?.usage?.context_tokens).toBe(105000);
   act(() => result.current.stop());
+  expect(result.current.isStreaming).toBe(true);
+  act(() => fake.emit("chat-model", { ...envelope, event: "turn_end", turn_seq: 3, outcome: "cancelled" }));
   expect(result.current.isStreaming).toBe(false);
   act(() => fake.emit("chat-model", { ...envelope, event: "model_request", request_id: "late", run_id: "run",
-    sequence: 3, turn_seq: 3, phase: "completed", usage: { prompt_tokens: 999, completion_tokens: 1,
+    sequence: 3, turn_seq: 4, phase: "completed", usage: { prompt_tokens: 999, completion_tokens: 1,
       context_tokens: 999, request_count: 2 } }));
   expect(result.current.isStreaming).toBe(false);
   expect(composerUsageSnapshots(result.current.messages, result.current.modelRequests).at(-1)?.usage?.context_tokens).toBe(105000);

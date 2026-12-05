@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent.session_helpers import run_session, save_completed_subagent
+from agent.session_helpers import make_agent_loop, run_session, save_completed_subagent
 from nanobot.agent.context import TranscriptInput
 from nanobot.agent.hooks import create_file_edit_activity_hook
 from nanobot.agent.loop import AgentLoop
@@ -35,7 +35,7 @@ def _make_loop(tmp_path: Path) -> AgentLoop:
     bus = MessageBus()
     provider = MagicMock(aclose=AsyncMock())
     provider.get_default_model.return_value = "test-model"
-    return AgentLoop(
+    return make_agent_loop(
         bus=bus,
         provider=provider,
         workspace=tmp_path,
@@ -57,13 +57,21 @@ def _attach_webui_runtime_events(loop: AgentLoop, bus: MessageBus) -> None:
 class TestToolEventProgress:
 
     @pytest.mark.asyncio
-    async def test_write_file_emits_file_edit_progress(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("tool_name", ["write_file", "workspace_write"])
+    async def test_write_file_emits_file_edit_progress(self, tmp_path: Path, tool_name: str) -> None:
         loop = _make_loop(tmp_path)
         target = tmp_path / "foo.txt"
         target.write_text("old\n", encoding="utf-8")
+
+        class NamedWriteTool(WriteFileTool):
+            @property
+            def name(self) -> str:
+                return tool_name
+
+        loop.tools.register(NamedWriteTool(workspace=tmp_path))
         tool_call = ToolCallRequest(
             id="call-write",
-            name="write_file",
+            name=tool_name,
             arguments={"path": "foo.txt", "content": "new\nextra\n"},
         )
         calls = iter([
@@ -71,11 +79,6 @@ class TestToolEventProgress:
             LLMResponse(content="Done", tool_calls=[]),
         ])
         loop.provider.chat_stream_with_retry = AsyncMock(side_effect=lambda *a, **kw: next(calls))
-        loop.tools.get_definitions = MagicMock(return_value=[])
-        tool = WriteFileTool(workspace=tmp_path)
-        loop.tools.prepare_call = MagicMock(
-            return_value=(tool, {"path": "foo.txt", "content": "new\nextra\n"}, None),
-        )
         file_events: list[dict] = []
 
         async def on_progress(
@@ -95,11 +98,12 @@ class TestToolEventProgress:
         )
 
         assert result.final_content == "Done"
+        assert target.read_text(encoding="utf-8") == "new\nextra\n"
         assert [event["phase"] for event in file_events] == ["start", "end"]
         assert file_events[0] == {
             "version": 1,
             "call_id": "call-write",
-            "tool": "write_file",
+            "tool": tool_name,
             "path": "foo.txt",
             "absolute_path": (tmp_path / "foo.txt").resolve().as_posix(),
             "phase": "start",
@@ -213,7 +217,7 @@ class TestToolEventProgress:
         bus = MessageBus()
         provider = MagicMock()
         provider.get_default_model.return_value = "test-model"
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
 
         tool_call = ToolCallRequest(id="tc1", name="exec", arguments={"command": "ls"})
         calls = iter([
@@ -279,7 +283,7 @@ class TestToolEventProgress:
         bus = MessageBus()
         provider = MagicMock()
         provider.get_default_model.return_value = "test-model"
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
         edit_events = [{
             "call_id": "call-write",
             "tool": "write_file",
@@ -335,7 +339,7 @@ class TestToolEventProgress:
         provider.chat_with_retry = AsyncMock()
         from nanobot.goal.assembly import install_goal
 
-        loop = AgentLoop(
+        loop = make_agent_loop(
             bus=bus,
             provider=provider,
             workspace=tmp_path,
@@ -398,7 +402,7 @@ class TestToolEventProgress:
         provider.get_default_model.return_value = "openai-codex/gpt-5.5"
         provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="Hello", tool_calls=[]))
         provider.chat_with_retry = AsyncMock()
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="openai-codex/gpt-5.5")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="openai-codex/gpt-5.5")
         loop.tools.get_definitions = MagicMock(return_value=[])
 
         await run_session(loop, InboundMessage(
@@ -434,7 +438,7 @@ class TestToolEventProgress:
 
         provider.chat_stream_with_retry = chat_stream_with_retry
         provider.chat_with_retry = AsyncMock()
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="openai-codex/gpt-5.5")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="openai-codex/gpt-5.5")
         _attach_webui_runtime_events(loop, bus)
         loop.tools.get_definitions = MagicMock(return_value=[])
 
@@ -487,7 +491,7 @@ class TestToolEventProgress:
 
         provider.chat_stream_with_retry = chat_stream_with_retry
         provider.chat_with_retry = AsyncMock()
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
         _attach_webui_runtime_events(loop, bus)
         loop.tools.get_definitions = MagicMock(return_value=[])
 
@@ -517,7 +521,7 @@ class TestToolEventProgress:
         self, tmp_path: Path, max_iterations: int,
     ) -> None:
         loop = _make_loop(tmp_path)
-        loop.max_iterations = max_iterations
+        loop.settings_store.update(max_tool_iterations=max_iterations)
         loop.tools.get_definitions = MagicMock(return_value=[])
         _attach_webui_runtime_events(loop, loop.bus)
         calls = 0
@@ -596,7 +600,7 @@ class TestToolEventProgress:
 
         provider.chat_stream_with_retry = chat_stream_with_retry
         provider.chat_with_retry = AsyncMock()
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
         _attach_webui_runtime_events(loop, bus)
         loop.tools.get_definitions = MagicMock(return_value=[])
 
@@ -637,9 +641,9 @@ class TestToolEventProgress:
             return LLMResponse(content="partial", finish_reason="length")
 
         provider.chat_stream_with_retry = chat_stream_with_retry
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
         _attach_webui_runtime_events(loop, bus)
-        loop.max_iterations = 1
+        loop.settings_store.update(max_tool_iterations=1)
         loop.tools.get_definitions = MagicMock(return_value=[])
 
         await run_session(loop, InboundMessage(
@@ -671,7 +675,7 @@ class TestToolEventProgress:
         bus = MessageBus()
         provider = MagicMock()
         provider.get_default_model.return_value = "test-model"
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
 
         async def cancel_after_merge(
             _msg: InboundMessage,
@@ -719,7 +723,7 @@ class TestToolEventProgress:
             LLMResponse(content=None, tool_calls=[]),
             LLMResponse(content="final answer", tool_calls=[]),
         ])
-        loop = AgentLoop(
+        loop = make_agent_loop(
             bus=bus,
             provider=provider,
             workspace=tmp_path,
@@ -778,7 +782,7 @@ class TestToolEventProgress:
 
         provider.chat_stream_with_retry = chat_stream_with_retry
         provider.chat_with_retry = AsyncMock()
-        loop = AgentLoop(
+        loop = make_agent_loop(
             bus=bus,
             provider=provider,
             workspace=tmp_path,
@@ -931,7 +935,7 @@ class TestToolEventProgress:
 
         provider.chat_stream_with_retry = chat_stream_with_retry
         provider.chat_with_retry = AsyncMock()
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="openai-codex/gpt-5.5")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="openai-codex/gpt-5.5")
         _attach_webui_runtime_events(loop, bus)
         loop.tools.get_definitions = MagicMock(return_value=[])
 
@@ -977,7 +981,7 @@ class TestToolEventProgress:
         provider = MagicMock()
         provider.get_default_model.return_value = "test-model"
         provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="Done", tool_calls=[]))
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
         _attach_webui_runtime_events(loop, bus)
         loop.tools.get_definitions = MagicMock(return_value=[])
 
@@ -1010,7 +1014,7 @@ class TestToolEventProgress:
         bus = MessageBus()
         provider = MagicMock()
         provider.get_default_model.return_value = "test-model"
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
         _attach_webui_runtime_events(loop, bus)
 
         async def raise_from_turn(*_args, **_kwargs):
@@ -1029,16 +1033,16 @@ class TestToolEventProgress:
         while bus.outbound_size > 0:
             outbound.append(await bus.consume_outbound())
 
-        error_msgs = [m for m in outbound if m.content == "Sorry, I encountered an error."]
+        assert all(m.event is not None for m in outbound)
         turn_end_msgs = [m for m in outbound if isinstance(m.event, TurnEndEvent)]
         statuses = [m for m in outbound if isinstance(m.event, GoalStatusEvent)]
 
-        assert len(error_msgs) == 1
         assert len(turn_end_msgs) == 1
+        end = turn_end_msgs[0].event
+        assert isinstance(end, TurnEndEvent) and (end.outcome, end.failure_kind) == ("failed", "internal")
         assert turn_end_msgs[0].content == ""
         assert turn_end_msgs[0].chat_id == "chat1"
         assert [m.event.status for m in statuses if isinstance(m.event, GoalStatusEvent)] == ["idle"]
-        assert outbound.index(error_msgs[0]) < outbound.index(turn_end_msgs[0])
         assert outbound.index(turn_end_msgs[0]) < outbound.index(statuses[-1])
 
     @pytest.mark.asyncio
@@ -1060,7 +1064,7 @@ class TestToolEventProgress:
             return LLMResponse(content="Generated title", tool_calls=[])
 
         provider.chat_stream_with_retry = AsyncMock(side_effect=chat_stream_with_retry)
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
         _attach_webui_runtime_events(loop, bus)
         loop.tools.get_definitions = MagicMock(return_value=[])
 
@@ -1109,7 +1113,7 @@ class TestToolEventProgress:
         provider = MagicMock()
         provider.get_default_model.return_value = "test-model"
         provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="Done", tool_calls=[]))
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
         _attach_webui_runtime_events(loop, bus)
         loop.tools.get_definitions = MagicMock(return_value=[])
 
@@ -1168,7 +1172,7 @@ class TestToolEventProgress:
         provider = MagicMock()
         provider.get_default_model.return_value = "test-model"
         provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="Done"))
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
         _attach_webui_runtime_events(loop, bus)
         loop.tools.get_definitions = MagicMock(return_value=[])
         session = loop.sessions.get_or_create("websocket:chat1")
@@ -1204,7 +1208,7 @@ class TestToolEventProgress:
         provider = MagicMock()
         provider.get_default_model.return_value = "test-model"
         provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="Done", tool_calls=[]))
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
         _attach_webui_runtime_events(loop, bus)
 
         scheduled: list[object] = []
@@ -1226,7 +1230,7 @@ class TestToolEventProgress:
         provider = MagicMock()
         provider.get_default_model.return_value = "test-model"
         provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="Done", tool_calls=[]))
-        loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+        loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
         loop.tools.get_definitions = MagicMock(return_value=[])
 
         await run_session(loop, InboundMessage(

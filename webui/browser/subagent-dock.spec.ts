@@ -59,7 +59,7 @@ for (const width of [1440, 390]) {
     await expect(tree).toBeVisible();
     const dock = page.getByTestId("subagent-task-dock");
     const panel = dock.getByRole("region", { name: "Subtasks", exact: true });
-    await settledMotion(panel);
+    await settledMotion(dock);
     const bounds = (await panel.boundingBox())!;
     const anchor = (await dock.boundingBox())!;
     expect(bounds.y).toBeGreaterThanOrEqual(0);
@@ -91,6 +91,18 @@ for (const width of [1440, 390]) {
       expect(stopBounds.height).toBeGreaterThanOrEqual(44);
     }
     await headerTitle.locator("..").screenshot({ path: info.outputPath("running-detail-header-stop.png") });
+    const detailBounds = (await detail.boundingBox())!;
+    const more = detail.getByRole("button", { name: "Message actions" }).first();
+    await more.click();
+    const actions = page.getByRole("dialog", { name: "Message actions" });
+    await expect(actions).toBeVisible();
+    await settledMotion(actions);
+    const backdrop = page.locator("[data-dialog-backdrop]").filter({ has: actions });
+    expect(await backdrop.boundingBox()).toEqual(detailBounds);
+    const sheet = (await actions.boundingBox())!;
+    expect(sheet.y + sheet.height).toBeCloseTo(detailBounds.y + detailBounds.height, 0);
+    await backdrop.click({ position: { x: 24, y: 24 } });
+    await expect(more).toBeFocused();
     await detail.getByRole("button", { name: "Close", exact: true }).click();
     await expect(detail).toHaveCount(0);
     await expect(tree).toBeVisible();
@@ -225,7 +237,7 @@ test("keeps the portaled dock scoped to the active conversation and honors reduc
   const tree = page.getByTestId("subagent-task-tree");
   await expect(tree).toBeVisible();
   await expect(tree.locator(".loading-ring-arc").first()).toHaveCSS("animation-name", "none");
-  await expect(portal.getByRole("region", { name: "Subtasks", exact: true })).toHaveCSS("transition-property", "none");
+  await expect(portal.locator(".subagent-task-dock-surface")).toHaveCSS("transition-property", "none");
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "切换活动面板", exact: true }).click();
   await expect(portal.getByTestId("subagent-task-dock")).toHaveCount(0);
@@ -449,6 +461,43 @@ test("keeps long task names, stop controls and detail handoff usable on a narrow
   await expect(row).toBeFocused();
 });
 
+test("carries a flick further into the settle than a stationary release at the same height", async ({ page }) => {
+  await page.goto("/browser/fixture.html?case=subagent-dock");
+  const trigger = page.getByTestId("subagent-task-dock-trigger");
+  const panel = page.getByTestId("subagent-task-dock").locator("[role=region]");
+  const cdp = await page.context().newCDPSession(page);
+  const heights: number[] = [];
+  for (const hold of [0.15, 0]) {
+    await settledMotion(page.getByTestId("subagent-task-dock"));
+    const bounds = (await trigger.boundingBox())!;
+    const x = bounds.x + 16;
+    const y = bounds.y + bounds.height / 2;
+    await page.mouse.move(x, y);
+    const time = Date.now() / 1000 - 0.25;
+    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", buttons: 1, x, y, timestamp: time });
+    for (let i = 1; i <= 4; i++) {
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1, x, y: y - 10 * i, timestamp: time + 0.005 * i });
+    }
+    const dock = page.getByTestId("subagent-task-dock");
+    const seam = await dock.evaluate(el => el.getBoundingClientRect().bottom);
+    await expect.poll(async () => seam - (await panel.boundingBox())!.y).toBe(40);
+    const sample = await dock.locator(".subagent-task-dock-surface").evaluateHandle((node, seam) => ({
+      height: new Promise<number>(resolve => node.addEventListener("transitionrun", () => {
+        const motion = node.getAnimations().find(a => a instanceof CSSTransition && a.transitionProperty === "transform")!;
+        motion.currentTime = Number(motion.effect!.getTiming().duration) / 4;
+        resolve(seam - node.querySelector("[role=region]")!.getBoundingClientRect().top);
+      }, { once: true })),
+    }), seam);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", x, y: y - 40, timestamp: time + 0.021 + hold });
+    heights.push(await sample.evaluate(result => result.height));
+    await expect(trigger).toHaveAttribute("aria-expanded", "true");
+    await settledMotion(page.getByTestId("subagent-task-dock"));
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("subagent-task-tree")).toHaveCount(0);
+  }
+  expect(heights[1]).toBeGreaterThan(heights[0] + 5);
+});
+
 test("follows the mouse before release and snaps without double toggling", async ({ page }, info) => {
   await page.goto("/browser/fixture.html?case=subagent-dock");
   const trigger = page.getByTestId("subagent-task-dock-trigger");
@@ -473,7 +522,9 @@ test("follows the mouse before release and snaps without double toggling", async
       const panel = page.getByTestId("subagent-task-dock").getByRole("region", { name: "Subtasks", exact: true });
       const panelBounds = (await panel.boundingBox())!;
       const composerBounds = (await page.locator(".thread-composer-surface").boundingBox())!;
-      expect(panelBounds.y + panelBounds.height).toBeCloseTo(composerBounds.y, 0);
+      // Only the portion above the composer seam may receive pointer input.
+      expect(panelBounds.y).toBeLessThan(composerBounds.y);
+      expect(await panel.evaluate((el, y) => el.contains(document.elementFromPoint(el.getBoundingClientRect().x + 8, y)), composerBounds.y + 2)).toBe(false);
       await page.screenshot({ path: info.outputPath(dy < 0 ? "mouse-drag-opening.png" : "mouse-drag-closing.png") });
     }
     await page.mouse.move(x + dx, y + dy, { steps: 4 });
@@ -481,6 +532,8 @@ test("follows the mouse before release and snaps without double toggling", async
   };
   await swipe(40, 2);
   await expect(trigger).toHaveAttribute("aria-expanded", "false");
+  await swipe(0, -16);
+  await expect(tree).toHaveCount(0);
   await swipe(0, -60);
   await expect(tree).toBeVisible();
   await settledMotion(page.getByTestId("subagent-task-dock"));
@@ -702,7 +755,7 @@ for (const width of [1440, 390]) {
     await trigger.click();
     await settledMotion(page.getByTestId("subagent-task-dock"));
     const input = page.getByRole("textbox").first();
-    for (const [query, inserted] of [["/", "/history"], ["@ref", "@reference "]]) {
+    for (const [query, inserted] of [["/", "/inspect"], ["@ref", "@reference "]]) {
       await input.fill(query);
       const option = page.getByRole("option").first();
       await expect(option).toBeVisible();

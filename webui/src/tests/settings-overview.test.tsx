@@ -7,7 +7,7 @@ import { NanobotClient } from "@/lib/nanobot-client";
 import { ClientProvider } from "@/providers/ClientProvider";
 import type { SettingsPayload } from "@/lib/types";
 import { DEFAULT_LOCAL_PREFS, LOCAL_PREFS_STORAGE_KEY, readLocalPreferences, writeLocalPreferences } from "@/lib/local-preferences";
-import { jsonResponse, settingsPayload, renderSettingsView, installSettingsViewTestHooks } from "@/tests/settings-test-utils";
+import { jsonResponse, settingsPayload, renderSettingsView, installSettingsViewTestHooks, selectToolType } from "@/tests/settings-test-utils";
 
   const thirdPartyBrandNotice =
     "Product names, logos, and brands are property of their respective owners. Use is for identification only and does not imply endorsement.";
@@ -132,7 +132,7 @@ describe("Settings overview and appearance", () => {
       initialSettings: { ...settingsPayload(), version: { current: "0.3.5", commit } },
     });
     expect(screen.getByText("v0.3.5")).toBeInTheDocument();
-    expect(screen.getByText("Checking...")).toBeVisible();
+    expect(screen.getByText("Checking")).toBeVisible();
     expect(document.querySelector('a[href*="/commit/"]')).toBeNull();
     const reportUrl = new URL(screen.getByRole("link", { name: "Report an issue" }).getAttribute("href")!);
     expect(reportUrl.searchParams.get("version")).toBe("0.3.5");
@@ -152,7 +152,7 @@ describe("Settings overview and appearance", () => {
     };
     render(
       <ClientProvider client={new NanobotClient({ url: "ws://localhost:8765" })} token="tok">
-        <HostNavigationContext.Provider value={{ kind: "embedded", name: "Remote", hostname: "private-host", open: vi.fn() }}>
+        <HostNavigationContext.Provider value={{ kind: "embedded", name: "Remote", hostname: "private-host", open: vi.fn(), manage: vi.fn() }}>
           <AboutSettings settings={payload} />
         </HostNavigationContext.Provider>
       </ClientProvider>,
@@ -348,8 +348,8 @@ describe("Settings overview and appearance", () => {
 
     renderSettingsView();
 
-    expect(await screen.findByText("No apps available.")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Browse MCP tools" }));
+    expect(await screen.findByText("No tools available")).toBeInTheDocument();
+    await selectToolType("MCP");
     expect(await screen.findByText("Add MCP")).toBeInTheDocument();
   });
 

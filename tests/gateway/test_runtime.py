@@ -128,6 +128,8 @@ def _foreground_child(
     runtime_dir: Path,
     duration_s: float,
     marker: Path,
+    *,
+    process_group: int | None = None,
 ) -> subprocess.Popen[str]:
     env = os.environ.copy()
     root = str(Path(__file__).resolve().parents[2])
@@ -144,7 +146,8 @@ def _foreground_child(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         env=env,
-        start_new_session=os.name != "nt",
+        process_group=process_group,
+        start_new_session=os.name != "nt" and process_group is None,
     )
 
 
@@ -234,6 +237,22 @@ def test_custom_instance_round_trips_the_same_child_selectors(tmp_path: Path) ->
 
     assert child == parent
     assert parent.paths.state_path.name.startswith("gateway.")
+
+
+@pytest.mark.parametrize("operation", ["start_background", "start_on_demand", "restart"])
+def test_live_home_selector_mismatch_does_not_replace_or_promote_gateway(tmp_path, operation):
+    paths = _paths(tmp_path)
+    runtime = GatewayRuntime(paths=paths, popen=lambda *_args, **_kwargs: pytest.fail("unexpected child"))
+    active = GatewayStartOptions(home=str(tmp_path), config_path=str(tmp_path / "external.json"), port=18790)
+    new = GatewayStartOptions(home=str(tmp_path), workspace=str(tmp_path / "project"), port=18790)
+    with runtime.foreground_instance(active):
+        lease = GatewayClientLease(runtime, kind="test")
+        lease.mark_ephemeral()
+        before = paths.state_path.read_bytes()
+        result = getattr(runtime, operation)(new)
+        assert not result.ok and "different --config or --workspace" in result.message
+        assert paths.state_path.read_bytes() == before
+        assert lease.snapshot().auto_stop
 
 
 def test_start_background_writes_state_and_child_command(tmp_path, monkeypatch):
@@ -393,6 +412,28 @@ def test_stop_allows_a_foreground_gateway_to_release_before_timeout(tmp_path):
             child.wait(timeout=3)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX process groups")
+def test_foreground_stop_spares_other_processes_in_the_same_group(tmp_path):
+    runtime = GatewayRuntime(paths=_paths(tmp_path))
+    marker = tmp_path / "foreground.marker"
+    # Model the launcher with a disposable group, never pytest's actual group.
+    peer = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], process_group=0)
+    try:
+        child = _foreground_child(tmp_path, 30, marker, process_group=peer.pid)
+        try:
+            assert _wait_for_claim(child, marker) == child.pid
+            assert os.getpgid(child.pid) == peer.pid
+            assert runtime.stop(timeout_s=2).ok
+            assert child.wait(timeout=3) == 0
+            assert peer.poll() is None
+        finally:
+            child.kill()
+            child.wait(timeout=3)
+    finally:
+        peer.kill()
+        peer.wait(timeout=3)
+
+
 def test_competing_foreground_claim_preserves_the_live_gateway(tmp_path):
     runtime = GatewayRuntime(paths=_paths(tmp_path))
     first_marker = tmp_path / "first.marker"
@@ -434,7 +475,7 @@ def test_stop_reaps_an_owned_child_without_consuming_the_shutdown_timeout(
     )
     monkeypatch.setattr(runtime, "_process_identity", lambda _pid: 12345)
     monkeypatch.setattr(
-        "nanobot.process_runtime.os.getpgid",
+        "nanobot.process_runtime.os.getsid",
         lambda _pid: process.pid,
         raising=False,
     )
@@ -1484,7 +1525,7 @@ def test_terminate_posix_tolerates_process_group_disappearing_before_sigkill(
     )
     waits = iter([False, True])
     monkeypatch.setattr(
-        "nanobot.process_runtime.os.getpgid",
+        "nanobot.process_runtime.os.getsid",
         lambda _pid: 1234,
         raising=False,
     )

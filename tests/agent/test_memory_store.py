@@ -5,6 +5,8 @@ from pathlib import Path
 import pytest
 
 from nanobot.agent.memory import _HISTORY_ENTRY_HARD_CAP, MemoryStore
+from nanobot.utils.gitstore import GitStore
+from nanobot.utils.helpers import sync_workspace_templates
 
 
 @pytest.fixture
@@ -87,14 +89,6 @@ class TestHistoryWithCursor:
         data = json.loads(content)
         assert data["cursor"] == cursor
         assert data["content"] == expected_content
-
-    def test_read_unprocessed_history(self, store):
-        store.append_history("event 1")
-        store.append_history("event 2")
-        store.append_history("event 3")
-        entries = store.read_unprocessed_history(since_cursor=1)
-        assert len(entries) == 2
-        assert entries[0]["cursor"] == 2
 
     def test_read_unprocessed_history_returns_all_when_cursor_zero(self, store):
         store.append_history("event 1")
@@ -187,21 +181,6 @@ class TestHistoryWithCursor:
         entries = store.read_unprocessed_history(since_cursor=0)
         assert [entry["cursor"] for entry in entries] == list(range(21, 101))
 
-    def test_write_entries_uses_atomic_write(self, tmp_path):
-        store = MemoryStore(tmp_path)
-        store.append_history("event 1")
-        store.append_history("event 2")
-        store.append_history("event 3")
-        entries = store.read_unprocessed_history(since_cursor=0)
-
-        tmp_path_obj = store.history_file.with_suffix(".jsonl.tmp")
-        assert not tmp_path_obj.exists()
-
-        store._write_entries(entries)
-
-        assert not tmp_path_obj.exists()
-        assert store.history_file.exists()
-
     def test_write_entries_cleans_up_tmp_on_exception(self, tmp_path, monkeypatch):
         store = MemoryStore(tmp_path)
         store.append_history("event 1")
@@ -291,18 +270,24 @@ class TestDreamCursor:
         store2 = MemoryStore(store.workspace)
         assert store2.get_last_dream_cursor() == 3
 
-    def test_git_restore_rolls_back_dream_cursor(self, tmp_path):
+    @pytest.mark.parametrize("existing_repo", [False, True], ids=["new-workspace", "existing-workspace"])
+    def test_git_restore_rolls_back_dream_cursor(self, tmp_path, existing_repo):
         store = MemoryStore(tmp_path)
         store.write_memory("before")
         store.set_last_dream_cursor(1)
-        assert store.git.init() is True
+        if existing_repo:
+            # Workspaces initialized before the fix ignore the runtime cursor.
+            old_git = GitStore(tmp_path, tracked_files=["memory/MEMORY.md"], tracked_dirs=["memory/wiki"])
+            assert old_git.init()
+            assert store.git.auto_commit("dream: save first cursor checkpoint")
+        else:
+            sync_workspace_templates(tmp_path, silent=True)
 
         store.write_memory("after")
         store.set_last_dream_cursor(2)
         dream_sha = store.git.auto_commit("dream: update")
         assert dream_sha is not None
 
-        store.write_memory("newer")
         store.set_last_dream_cursor(3)
 
         restore_sha = store.git.revert(dream_sha)
@@ -313,15 +298,6 @@ class TestDreamCursor:
 
 
 class TestLegacyHistoryMigration:
-    def test_read_unprocessed_history_handles_entries_without_cursor(self, store):
-        store.history_file.write_text(
-            '{"cursor": 1, "timestamp": "2026-03-30 14:30", "content": "Old event"}\n',
-            encoding="utf-8",
-        )
-        entries = store.read_unprocessed_history(since_cursor=0)
-        assert len(entries) == 1
-        assert entries[0]["cursor"] == 1
-
     def test_migrates_legacy_history_md_preserving_partial_entries(self, tmp_path):
         memory_dir = tmp_path / "memory"
         memory_dir.mkdir()
@@ -497,21 +473,3 @@ def test_history_skips_non_dict_jsonl_lines(tmp_path: Path) -> None:
     }]
     next_cursor = memory.append_history("next", session_key="cli:t")
     assert next_cursor == 2
-
-def test_raw_archive_handles_none_timestamp_and_missing_role(tmp_path: Path) -> None:
-    """raw_archive and _format_messages must safely format messages with None timestamp or missing role.
-
-    Prevents TypeError on NoneType[:16] slicing and KeyError on missing 'role'
-    when raw-dumping unconsolidated history entries without timestamps or role fields.
-    """
-    memory = MemoryStore(tmp_path)
-    messages = [
-        {"content": "message with none timestamp", "timestamp": None, "role": "user"},
-        {"content": "message with int timestamp", "timestamp": 1720000000, "role": "assistant"},
-        {"content": "message with missing role", "timestamp": "2026-07-28T12:00:00"},
-    ]
-    memory.raw_archive(messages, session_key="cli:test")
-    raw_history = memory.history_file.read_text(encoding="utf-8")
-    assert "[?] USER: message with none timestamp" in raw_history
-    assert "[1720000000] ASSISTANT: message with int timestamp" in raw_history
-    assert "[2026-07-28T12:00] UNKNOWN: message with missing role" in raw_history

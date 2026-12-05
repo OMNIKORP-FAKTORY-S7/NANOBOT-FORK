@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+from agent.session_helpers import make_agent_loop
 
 from nanobot.context_graph import graph_from_sources
 from nanobot.context_sources import PromptSourcesEvent, capture_sources
@@ -57,14 +58,12 @@ def test_repeated_source_analysis_resolves_links_in_the_current_directory(tmp_pa
     assert source_receipt(first / "SKILL.md", "[New](new.md)")["links"] == [str(first / "new.md")]
 
 
-def test_source_token_estimate_updates_when_tokenizer_becomes_available(tmp_path: Path, monkeypatch):
+def test_source_receipt_counts_ordinary_tokens(tmp_path: Path, monkeypatch):
     import tiktoken
 
     import nanobot.file_references as context_graph
 
-    content = "Hello world"
-    monkeypatch.setattr(context_graph, "get_token_encoding", lambda: None)
-    assert source_receipt(tmp_path / "source.txt", content)["tokens"] == len(content.encode())
+    content = "Hello world <|endoftext|>"
     encoding = tiktoken.get_encoding("cl100k_base")
     monkeypatch.setattr(context_graph, "get_token_encoding", lambda: encoding)
     assert source_receipt(tmp_path / "source.txt", content)["tokens"] == len(encoding.encode_ordinary(content))
@@ -190,7 +189,6 @@ async def test_queued_skill_sources_reach_the_request(tmp_path: Path):
     from unittest.mock import AsyncMock, MagicMock
 
     from nanobot.agent.context import TranscriptInput
-    from nanobot.agent.loop import AgentLoop
     from nanobot.agent.tools.context import RequestContext
     from nanobot.bus.events import InboundMessage
     from nanobot.bus.queue import MessageBus
@@ -202,14 +200,14 @@ async def test_queued_skill_sources_reach_the_request(tmp_path: Path):
     provider = MagicMock()
     provider.get_default_model.return_value = 'test-model'
     provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content='Done', tool_calls=[], usage=None))
-    loop = AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path, model='test-model')
+    loop = make_agent_loop(bus=MessageBus(), provider=provider, workspace=tmp_path, model='test-model')
     loop.tools.get_definitions = MagicMock(return_value=[])
     session = await loop.sessions.state.get('websocket:skill-provenance')
     message = InboundMessage(channel='websocket', sender_id='user', chat_id='skill-provenance', content='$example')
     runtime = loop.llm_runtime()
     request = RequestContext(channel='websocket', chat_id='skill-provenance', session_key=session.key,
                              runtime=runtime, original_user_text='$example')
-    blocks = await loop._resolve_runtime_context_for_request(request, loop.tools)
+    blocks = await loop._resolve_runtime_context_for_request(request, loop.tools, include_memory=True)
     assert await loop._persist_user_message_early(message, session, runtime_context_blocks=blocks)
     expected_path = str(skill / 'SKILL.md')
     from nanobot.events import EventSink

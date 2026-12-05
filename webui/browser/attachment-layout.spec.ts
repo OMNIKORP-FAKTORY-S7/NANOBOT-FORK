@@ -86,7 +86,10 @@ for (const width of [1024, 360]) {
           expect(Math.abs(Math.max(...imageBoxes.map((image) => image.right)) - right)).toBeLessThanOrEqual(2);
         }
         await expect(card.getByRole("link")).toHaveAccessibleName(`${chinese ? "下载" : "Download"} archive.zip`);
-        await expect(card.getByText("ZIP", { exact: true })).toBeVisible();
+        const typeLabel = card.getByText("zip", { exact: true });
+        await expect(typeLabel).toBeVisible();
+        await expect(typeLabel).toHaveCSS("text-transform", "none");
+        await expect(typeLabel).toHaveCSS("letter-spacing", "normal");
       }
 
       const files = page.getByRole("region", { name: "Multiple files and long names" }).locator("[data-file-attachment]");
@@ -116,7 +119,7 @@ for (const width of [1024, 360]) {
         expect(target.x + target.width).toBeLessThanOrEqual(box.x + box.width);
         expect(target.y).toBeGreaterThanOrEqual(box.y);
         expect(target.y + target.height).toBeLessThanOrEqual(box.y + box.height);
-        const icon = download.locator("svg.lucide-download");
+        const icon = download.locator('svg[data-icon="download"]');
         await expect(icon).toBeVisible();
         const iconBox = await bounds(icon);
         expect(iconBox.width).toBeGreaterThanOrEqual(12);
@@ -126,8 +129,8 @@ for (const width of [1024, 360]) {
         expect(iconBox.y + iconBox.height).toBeLessThanOrEqual(target.y + target.height);
       }
       for (const [index, filename, type] of [
-        [0, "release-deliverables-with-a-very-long-English-filename-for-layout-regression.zip", "ZIP"],
-        [1, "项目交付资料与详细验收记录包含中英文的超长文件名称-final-review.pdf", "PDF"],
+        [0, "release-deliverables-with-a-very-long-English-filename-for-layout-regression.zip", "zip"],
+        [1, "项目交付资料与详细验收记录包含中英文的超长文件名称-final-review.pdf", "pdf"],
       ] as const) {
         const card = files.nth(index);
         await expect(card.getByRole("button", { name: filename, exact: true })).toHaveText(type);
@@ -150,6 +153,31 @@ for (const width of [1024, 360]) {
   }
 }
 
+test("attachment-only pending messages keep static dashed edges in forced colors", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("nanobot.locale", "en"));
+  await page.emulateMedia({ forcedColors: "active", reducedMotion: "no-preference", colorScheme: "dark" });
+  await page.goto("/browser/fixture.html?case=attachments&processing");
+
+  const solid = page.getByRole("region", { name: "Attachments: consumed" });
+  const fileSurface = "[data-file-attachment] > span";
+  await expect(solid.locator(fileSurface)).toHaveCSS("border-top-style", "solid");
+  await expect(solid.locator("[data-pending-edge-overlay]")).toHaveCount(0);
+
+  const region = page.getByRole("region", { name: "Attachments: pending" });
+  const card = region.locator(fileSurface);
+  await expect(card).toHaveCSS("border-top-style", "dashed");
+  await expect(card.locator("[data-pending-edge-overlay]")).toBeHidden();
+  const box = await bounds(card);
+  expect({ width: box.width, height: box.height }).toEqual({ width: 96, height: 96 });
+  const mediaEdges = region.locator('[data-solid-tone="media"] > .pending-edge-layer-dashed');
+  await expect(mediaEdges).toHaveCount(2);
+  for (const edge of await mediaEdges.all()) {
+    await expect(edge).toBeVisible();
+    await expect(edge).toHaveCSS("border-top-style", "dashed");
+    await expect(edge).toHaveCSS("animation-name", "none");
+  }
+});
+
 test("image lightbox and file download remain keyboard accessible", async ({ page }, testInfo) => {
   await page.route("**/fixture/retry.webm", (route) => route.fulfill({ status: 503, body: "Temporarily unavailable" }));
   await openAttachments(page);
@@ -162,9 +190,17 @@ test("image lightbox and file download remain keyboard accessible", async ({ pag
   await page.keyboard.press("ArrowRight");
   await expect(page.getByRole("dialog", { name: "Blue study.svg" })).toBeVisible();
   await page.keyboard.press("End");
-  await expect(page.getByRole("dialog", { name: "Green study.svg" })).toBeVisible();
+  const lightbox = page.getByRole("dialog", { name: "Green study.svg" });
+  await expect(lightbox).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("lightbox.png") });
   await testInfo.attach("image lightbox", { path: testInfo.outputPath("lightbox.png"), contentType: "image/png" });
+  const viewport = lightbox.getByTestId("image-zoom-viewport");
+  await viewport.click();
+  await expect(viewport).toHaveCSS("box-shadow", "none");
+  await page.keyboard.press("=");
+  await expect(lightbox.getByRole("button", { name: "Fit image" })).toHaveText("150%");
+  await expect(viewport).toBeFocused();
+  await expect(viewport).not.toHaveCSS("box-shadow", "none");
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(firstImage).toBeFocused();
@@ -238,3 +274,29 @@ test("native video controls play the clip and retry recovers a failed media requ
   await page.screenshot({ path: testInfo.outputPath("video-recovered.png"), fullPage: true });
   await testInfo.attach("video retry recovered", { path: testInfo.outputPath("video-recovered.png"), contentType: "image/png" });
 });
+
+for (const reducedMotion of ["no-preference", "reduce"] as const) {
+  test(`closes the navigated image back to its original thumbnail (${reducedMotion})`, async ({ page }) => {
+    await openAttachments(page);
+    await page.emulateMedia({ reducedMotion });
+    const trigger = page.getByRole("button", { name: "View image: Coral study.svg", exact: true, includeHidden: true });
+    await trigger.click();
+    await page.keyboard.press("ArrowRight");
+    const lightbox = page.getByRole("dialog", { name: "Blue study.svg" });
+    await lightbox.getByRole("button", { name: "Zoom in" }).click();
+    const hold = await page.addStyleTag({ content: '[data-state="closed"] { animation-play-state: paused !important; }' });
+    await lightbox.getByRole("button", { name: "Close image preview", exact: true }).click();
+    if (reducedMotion === "no-preference") {
+      const closing = page.locator('[role="dialog"][data-state="closed"]');
+      await expect(closing.locator('img[alt="Blue study.svg"]')).toBeVisible();
+      await expect(closing.getByText("2 / 3")).toBeVisible();
+      await expect(closing.getByText("150%")).toBeVisible();
+      await expect(trigger).not.toBeFocused();
+      await page.keyboard.press("ArrowRight");
+      await expect(closing.getByText("2 / 3")).toBeVisible();
+      await hold.evaluate(node => node.parentNode?.removeChild(node));
+    }
+    await expect(page.locator('[role="dialog"]')).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+  });
+}

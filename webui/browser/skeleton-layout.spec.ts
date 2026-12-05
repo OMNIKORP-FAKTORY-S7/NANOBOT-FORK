@@ -51,6 +51,9 @@ for (const width of [390, 1440]) {
         for (const [surface, [loadedSelector, loadingSelector]] of Object.entries(catalogRows)) {
           await page.goto(fixture(surface));
           const loaded = page.locator(loadedSelector).first();
+          const search = await box(page.locator(".catalog-search input"));
+          const toolbarControls = page.locator(".catalog-controls");
+          const controls = await box(toolbarControls);
           const row = await box(loaded);
           const icon = await box(surface === "channels" ? loaded.locator('[data-testid^="channel-logo"]')
             : loaded.locator(surface === "apps" ? ":scope > :first-child > :first-child" : ":scope > :first-child"));
@@ -58,6 +61,8 @@ for (const width of [390, 1440]) {
           const action = width === 1440 || surface !== "skills" ? await box(loaded.locator(":scope > :last-child")) : null;
           await page.goto(fixture(surface, true));
           const skeleton = status(page).locator(loadingSelector).first();
+          sameBox(await box(page.locator(".catalog-search input")), search);
+          sameBox(await box(toolbarControls), controls);
           sameBox(await box(skeleton), row);
           sameBox(await box(skeleton.locator(surface === "apps" ? ":scope > :first-child > :first-child" : ":scope > :first-child")), icon);
           const placeholder = await box(skeleton.locator(surface === "apps"
@@ -69,6 +74,25 @@ for (const width of [390, 1440]) {
           await noOverflow(page);
         }
       });
+
+      test("MCP tools preserve the localized toolbar and checkbox rows", async ({ page }) => {
+        await page.goto(fixture("tools"));
+        const loaded = page.getByRole("tabpanel");
+        await expect(loaded.getByRole("checkbox")).toHaveCount(6);
+        await settle(page);
+        const row = await box(loaded.locator("label:has(input[type=checkbox])").first());
+        const search = await box(loaded.locator("input:not([type=checkbox])"));
+        await page.goto(fixture("tools", true));
+        await expect(status(page)).toBeVisible();
+        await settle(page);
+        sameBox(await box(status(page).locator(".min-h-11").first()), row);
+        sameBox(await box(status(page).locator("[aria-hidden] > .flex > :first-child")), search);
+        await noOverflow(page);
+      });
+
+      // The toolbars above size to translated controls. The rows and files below use
+      // fixed fixture content: cover both layouts and locales without crossing them.
+      if (locale !== (width === 390 ? "zh-CN" : "en")) return;
 
       test("marketplace skeletons preserve groups, ranks and provider-specific trend columns", async ({ page }) => {
         let release = () => {};
@@ -88,8 +112,10 @@ for (const width of [390, 1440]) {
           const requested = page.waitForRequest(view === "search" ? "**/api/webui/skills/search?**" : "**/api/webui/skills/trending?**");
           try {
             await page.goto(fixture("marketplace"));
-            if (view === "single") await page.getByRole("tab", { name: "skills.sh", exact: true }).click();
-            if (view === "search") await page.locator("input").fill("project");
+            if (view === "single") {
+              await page.getByRole("radio", { name: "skills.sh", exact: true }).locator("..").click();
+            }
+            if (view === "search") await page.getByRole("textbox").fill("project");
             await requested;
             const skeletons = status(page).locator(".py-3\\.5");
             const count = view === "single" ? 5 : 10;
@@ -153,21 +179,6 @@ for (const width of [390, 1440]) {
         }
       });
 
-      test("MCP tools preserve the localized toolbar and checkbox rows", async ({ page }) => {
-        await page.goto(fixture("tools"));
-        const loaded = page.getByRole("tabpanel");
-        await expect(loaded.getByRole("checkbox")).toHaveCount(6);
-        await settle(page);
-        const row = await box(loaded.locator("label:has(input[type=checkbox])").first());
-        const search = await box(loaded.locator("input:not([type=checkbox])"));
-        await page.goto(fixture("tools", true));
-        await expect(status(page)).toBeVisible();
-        await settle(page);
-        sameBox(await box(status(page).locator(".min-h-11").first()), row);
-        sameBox(await box(status(page).locator("[aria-hidden] > .flex > :first-child")), search);
-        await noOverflow(page);
-      });
-
       test("directory loading preserves the centered whole-row viewport and scrollbar gutter", async ({ page }) => {
         let release = () => {};
         let blocked = false;
@@ -210,18 +221,16 @@ for (const width of [390, 1440]) {
         const line = await box(status(page).locator(".font-mono > div > :last-child").first());
         expect(line.x).toBeCloseTo(code.x, 1);
         await noOverflow(page);
+        await page.goto(fixture("markdown", true));
+        const controls = await box(status(page).locator("[aria-hidden] > .flex").first());
+        const title = await box(status(page).locator("[data-file-preview-heading-skeleton]"));
+        await noOverflow(page);
         await page.goto(fixture("markdown"));
         const heading = await box(page.getByRole("heading", { name: "Project overview" }));
-        const controls = await box(page.getByTestId("file-preview-panel").locator(":scope > div").first());
-        await page.goto(fixture("markdown", true));
-        sameBox(await box(status(page).locator("[aria-hidden] > .flex").first()), controls);
-        const title = await box(status(page).locator("[data-file-preview-heading-skeleton]"));
+        sameBox(controls, await box(page.getByTestId("file-preview-panel").locator(":scope > div").first()));
         sameBox(title, heading);
         expect(title.x).toBe(heading.x);
         expect(title.y + title.height / 2).toBe(heading.y + heading.height / 2);
-        await noOverflow(page);
-        await page.goto(fixture("markdown"));
-        await expect(page.getByRole("heading", { name: "Project overview" })).toBeVisible();
         await page.getByTestId("file-preview-panel").getByRole("button", { name: locale === "en" ? "Source" : "原文", exact: true }).click();
         await expect(page.getByTestId("viewport-code-rows")).toBeVisible();
         const markdownSource = await box(page.locator("pre"));

@@ -6,6 +6,8 @@ import {
   installSettingsViewTestHooks,
   jsonResponse,
   renderSettingsView,
+  selectToolType,
+  showOnlyReadyTools,
   requestMutationMock,
   settingsPayload,
 } from "@/tests/settings-test-utils";
@@ -43,7 +45,7 @@ async function connectXmind() {
 describe("SettingsView Apps catalog", () => {
   installSettingsViewTestHooks();
 
-  it("searches within the selected readiness or kind filter", async () => {
+  it("combines independent type and readiness filters with search", async () => {
     const figmaLocal = { ...xmindMcpPreset, name: "figma-local", display_name: "Figma local" };
     const figmaConnected = {
       ...xmindMcpPreset, name: "figma-connected", display_name: "Figma connected",
@@ -72,18 +74,23 @@ describe("SettingsView Apps catalog", () => {
     }));
 
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "Ready" }));
+    await showOnlyReadyTools(true);
     fireEvent.change(screen.getByPlaceholderText("Search tools"), { target: { value: "figma" } });
     expect(await screen.findByRole("heading", { name: "Figma connected" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Figma CLI" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Figma local" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Figma pending" })).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Photoshop CLI" })).not.toBeInTheDocument());
 
-    fireEvent.click(screen.getByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    expect(screen.getByRole("switch", { name: "Ready only" })).toBeChecked();
+    expect(screen.queryByRole("heading", { name: "Figma local" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Figma CLI" })).not.toBeInTheDocument();
+    await showOnlyReadyTools(false);
     expect(screen.getByRole("heading", { name: "Figma local" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Figma connected" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Figma CLI" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Apps" }));
+    await selectToolType("CLI Apps");
     expect(screen.getByRole("heading", { name: "Figma pending" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Figma local" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Photoshop CLI" })).not.toBeInTheDocument();
@@ -102,7 +109,8 @@ describe("SettingsView Apps catalog", () => {
       return { ok: false, status: 404, text: async () => "Not found" } as Response;
     }));
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
     fireEvent.click(await screen.findByRole("button", { name: "Connect Xmind" }));
     const dialog = await screen.findByRole("dialog", { name: "Xmind" });
     const configure = within(dialog).queryByRole("button", { name: "Configure proxy" });
@@ -158,12 +166,16 @@ describe("SettingsView Apps catalog", () => {
     });
 
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
     fireEvent.click(await screen.findByRole("button", { name: "Connect Metabase" }));
 
     const dialog = await screen.findByRole("dialog", { name: "Metabase" });
     const connect = within(dialog).getByRole("button", { name: "Connect" });
-    expect(connect).toBeDisabled();
+    fireEvent.click(connect);
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("Enter MCP server URL.");
+    expect(requestMutationMock).not.toHaveBeenCalled();
+    expect(window.open).not.toHaveBeenCalled();
     fireEvent.change(within(dialog).getByRole("textbox", { name: "MCP server URL" }), {
       target: { value: "https://analytics.example.com/api/metabase-mcp" },
     });
@@ -247,7 +259,8 @@ describe("SettingsView Apps catalog", () => {
     vi.stubGlobal("open", open);
 
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
     expect(screen.getByText("MCP tools")).toBeInTheDocument();
     const connectButton = await screen.findByRole("button", { name: "Connect Xmind" });
     expect(connectButton).toHaveTextContent("Connect");
@@ -273,11 +286,11 @@ describe("SettingsView Apps catalog", () => {
       "https://accounts.xmind.test/authorize?state=state-123",
     ));
     expect(popup.opener).toBeNull();
-    expect(screen.getByRole("status")).toHaveTextContent(
+    expect(screen.getByRole("status", { name: "OAuth sign-in" })).toHaveTextContent(
       "Complete sign-in in the browser window.",
     );
     expect(screen.getByRole("button", { name: "Xmind" })).toHaveAccessibleDescription(
-      "Connecting…",
+      "Connecting",
     );
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
 
@@ -320,25 +333,26 @@ describe("SettingsView Apps catalog", () => {
     requestMutationMock.mockRejectedValueOnce(new Error("Stopped after request assertion"));
 
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "Ready" }));
-    expect(await screen.findByText("No tools are ready yet.")).toBeInTheDocument();
+    await showOnlyReadyTools(true);
+    expect(await screen.findByText("No tools are ready yet")).toBeInTheDocument();
 
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
 
     const heading = await screen.findByRole("heading", { name: "Xmind" });
     const row = heading.closest("article");
     expect(row).not.toBeNull();
     expect(row?.parentElement).toHaveClass("xl:grid-cols-2");
-    const failed = within(row as HTMLElement).getByText("Connection failed.");
+    const failed = within(row as HTMLElement).getByText("Connection failed");
     expect(failed.closest("button")).toHaveAccessibleName("Xmind");
-    expect(failed.closest("p")?.querySelector(".lucide-triangle-alert")).not.toBeNull();
-    expect(row?.querySelector(".lucide-check")).toBeNull();
+    expect(failed.closest("p")?.querySelector('[data-icon="alert-triangle"]')).not.toBeNull();
+    expect(row?.querySelector('[data-icon="check"]')).toBeNull();
     expect(within(row as HTMLElement).getByRole("button", { name: "Manage Xmind" })).toHaveTextContent(
       "Fix connection",
     );
 
     await act(async () => { await i18n.changeLanguage("zh-CN"); });
-    expect(within(row as HTMLElement).getByText("连接失败。")).toBeInTheDocument();
+    expect(within(row as HTMLElement).getByText("连接失败")).toBeInTheDocument();
     const manage = within(row as HTMLElement).getByRole("button", { name: "管理 Xmind" });
     expect(manage).toHaveTextContent("修复连接");
     fireEvent.click(manage);
@@ -382,14 +396,58 @@ describe("SettingsView Apps catalog", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
 
     const heading = await screen.findByRole("heading", { name: "Xmind" });
     const row = heading.closest("article");
     expect(row).not.toBeNull();
-    expect(within(row as HTMLElement).getByText("Connection failed.")).toBeInTheDocument();
+    expect(within(row as HTMLElement).getByText("Connection failed")).toBeInTheDocument();
     expect(within(row as HTMLElement).getByRole("button", { name: "Manage Xmind" }))
       .toHaveTextContent("Fix connection");
+  });
+
+  it.each([
+    { status: 504, message: "No reply", timeout: true },
+    { status: 400, message: "WebUI request timed out after 20000ms", timeout: false },
+  ])("uses status $status, not its message, to decide whether to read back a proxy change", async ({ status, message, timeout }) => {
+    let submitted = false;
+    let readsAfterSubmit = 0;
+    const settings = { ...settingsPayload(), runtime_config: { "network.proxy": "http://proxy.test:8080" } };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/settings") return jsonResponse(settings);
+      if (url === "/api/settings/cli-apps") return jsonResponse({ apps: [], installed_count: 0 });
+      if (url === "/api/settings/mcp-presets") {
+        const applying = submitted && ++readsAfterSubmit === 1;
+        return jsonResponse({ presets: [{
+          ...xmindMcpPreset, installed: true, configured: true, status: "configured", use_proxy: submitted,
+          runtime_status: applying ? "connecting" : "connected", proxy_apply_status: applying ? "applying" : "applied",
+        }], installed_count: 1 });
+      }
+      return jsonResponse({});
+    }));
+    requestMutationMock.mockImplementation(async () => {
+      submitted = true;
+      throw Object.assign(new Error(message), { status });
+    });
+    renderSettingsView({ initialSection: "apps" });
+    await showOnlyReadyTools(true);
+    fireEvent.click(await screen.findByRole("button", { name: "Manage Xmind" }));
+    const dialog = await screen.findByRole("dialog", { name: "Xmind" });
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Connection" }));
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Use proxy" }));
+    const notice = await within(dialog).findByText(timeout ? i18n.t("settings.mcp.requestTimeout") : message);
+    expect(notice.closest('[data-toast-tone="error"]')).not.toBeNull();
+    if (timeout) {
+      expect(await within(dialog).findByText(i18n.t("settings.mcp.connectingLabel"), { exact: true })).toBeInTheDocument();
+      await waitFor(() => expect(readsAfterSubmit).toBe(2), { timeout: 2500 });
+      expect(within(dialog).getByRole("switch", { name: "Use proxy" })).toBeChecked();
+    } else {
+      expect(readsAfterSubmit).toBe(0);
+      expect(within(dialog).getByRole("switch", { name: "Use proxy" })).not.toBeChecked();
+    }
+    expect(requestMutationMock.mock.calls.map(([action]) => action)).toEqual(["settings.mcp.proxy"]);
   });
 
   it("refreshes a connecting MCP snapshot until the runtime attempt settles", async () => {
@@ -425,14 +483,15 @@ describe("SettingsView Apps catalog", () => {
 
     const client = { requestMutation: requestMutationMock, status: "open", onStatus: () => () => {} } as never;
     renderSettingsView({ client, initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
 
     expect(await screen.findByRole("button", { name: "Xmind" }))
-      .toHaveAccessibleDescription("Connecting…");
+      .toHaveAccessibleDescription("Connecting");
     cleanup();
     renderSettingsView({ client, initialSection: "apps", initialSettings: settingsPayload() });
-    fireEvent.click(screen.getByRole("button", { name: "MCP" }));
-    expect(screen.getByRole("button", { name: "Xmind" })).toHaveAccessibleDescription("Connecting…");
+    await selectToolType("MCP");
+    expect(screen.getByRole("button", { name: "Xmind" })).toHaveAccessibleDescription("Connecting");
     expect(mcpPresetRequests).toBe(1);
     expect(await screen.findByRole(
       "button",
@@ -441,11 +500,14 @@ describe("SettingsView Apps catalog", () => {
     )).toHaveTextContent("Manage");
     expect(mcpPresetRequests).toBe(2);
 
-    fireEvent.click(screen.getByRole("button", { name: "Ready" }));
+    await showOnlyReadyTools(true);
     expect(await screen.findByRole("heading", { name: "Xmind" })).toBeInTheDocument();
   });
 
-  it("retries a failed custom MCP and only shows a success check after it connects", async () => {
+  it.each([
+    { runtime_status: "failed" },
+    { runtime_status: "connected", proxy_apply_status: "failed" },
+  ])("keeps an unusable custom MCP out of Ready until reconnect succeeds ($runtime_status)", async (runtime) => {
     const failedCustom = {
       ...xmindMcpPreset,
       name: "team-docs",
@@ -456,10 +518,10 @@ describe("SettingsView Apps catalog", () => {
       configured: true,
       available: true,
       status: "configured",
-      runtime_status: "failed",
+      ...runtime,
       connection_summary: "https://mcp.example.com/mcp",
     };
-    const connectedCustom = { ...failedCustom, runtime_status: "connected" };
+    const connectedCustom = { ...failedCustom, runtime_status: "connected", proxy_apply_status: "applied" };
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === "/api/settings") return jsonResponse(settingsPayload());
@@ -486,8 +548,11 @@ describe("SettingsView Apps catalog", () => {
     });
 
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
-    expect(await screen.findByText("Connection failed.")).toBeInTheDocument();
+    await selectToolType("MCP");
+    await showOnlyReadyTools(true);
+    expect(await screen.findByText("No tools are ready yet")).toBeInTheDocument();
+    await showOnlyReadyTools(false);
+    expect(await screen.findByText("Connection failed")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Manage team-docs" }));
     fireEvent.click(within(screen.getByRole("dialog", { name: "team-docs" }))
@@ -500,7 +565,8 @@ describe("SettingsView Apps catalog", () => {
     ));
     const connected = await screen.findByRole("button", { name: "Manage team-docs" });
     expect(connected).toHaveTextContent("Manage");
-    fireEvent.click(screen.getByRole("button", { name: "Ready" }));
+    await selectToolType("All");
+    await showOnlyReadyTools(true);
     const readyHeading = await screen.findByRole("heading", { name: "team-docs" });
     expect(within(readyHeading.closest("article") as HTMLElement).getByText("MCP"))
       .toBeInTheDocument();
@@ -546,7 +612,8 @@ describe("SettingsView Apps catalog", () => {
     });
 
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
     fireEvent.click(await screen.findByRole("button", { name: "Custom" }));
 
     fireEvent.change(screen.getByLabelText("Server name"), {
@@ -673,12 +740,13 @@ describe("SettingsView Apps catalog", () => {
     vi.stubGlobal("open", vi.fn(() => popup));
 
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
     await connectXmind();
 
     const callbackInput = await screen.findByRole("textbox", { name: "Callback URL" });
     expect(screen.getByText(/localhost page will not load/i)).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent(
+    expect(screen.getByRole("status", { name: "OAuth sign-in" })).toHaveTextContent(
       "Finish signing in, then paste the callback URL into nanobot.",
     );
 
@@ -740,11 +808,12 @@ describe("SettingsView Apps catalog", () => {
     vi.stubGlobal("open", vi.fn(() => popup));
 
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
     await connectXmind();
 
     const cancelButton = await screen.findByRole("button", { name: "Cancel" });
-    expect(screen.getByRole("button", { name: "Xmind" })).toHaveAccessibleDescription("Connecting…");
+    expect(screen.getByRole("button", { name: "Xmind" })).toHaveAccessibleDescription("Connecting");
     popup.closed = true;
     fireEvent.click(cancelButton);
 
@@ -796,7 +865,8 @@ describe("SettingsView Apps catalog", () => {
     });
 
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
     fireEvent.click(await screen.findByRole("button", { name: "Manage Xmind" }));
     const dialog = screen.getByRole("dialog", { name: "Xmind" });
     fireEvent.click(within(dialog).getByRole("tab", { name: "Connection" }));
@@ -846,11 +916,12 @@ describe("SettingsView Apps catalog", () => {
     vi.stubGlobal("open", open);
 
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
     await connectXmind();
 
     const continueButton = await screen.findByRole("button", { name: "Continue sign-in" });
-    expect(screen.getByRole("status")).toHaveTextContent("Open the sign-in page to continue.");
+    expect(screen.getByRole("status", { name: "OAuth sign-in" })).toHaveTextContent("Open the sign-in page to continue.");
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
     fireEvent.click(continueButton);
     expect(open).toHaveBeenLastCalledWith(
@@ -916,11 +987,12 @@ describe("SettingsView Apps catalog", () => {
     vi.stubGlobal("open", vi.fn(() => popup));
 
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
     await connectXmind();
 
     await waitFor(() => expect(statusCalls).toBe(1), { timeout: 2000 });
-    expect(screen.getByRole("status")).toHaveTextContent(
+    expect(screen.getByRole("status", { name: "OAuth sign-in" })).toHaveTextContent(
       "Complete sign-in in the browser window.",
     );
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();

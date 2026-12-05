@@ -1,11 +1,14 @@
 import asyncio
+import io
 import re
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from nanobot.channels.websocket.attachment_policy import AttachmentIngressLimits
 from nanobot.channels.websocket.attachment_store import AttachmentStore, AttachmentUploadError
+from nanobot.utils.image_dimensions import read_image_dimensions
 from nanobot.utils.media_decode import save_base64_data_url
 
 
@@ -16,6 +19,17 @@ async def chunks(raw: bytes):
 
 async def upload(store, raw=b"attachment", owner="owner", mime="image/png", **kwargs):
     return await store.upload(chunks(raw), owner=owner, mime=mime, size=len(raw), **kwargs)
+
+
+async def test_upload_records_oriented_dimensions_before_commit(tmp_path):
+    store = AttachmentStore(tmp_path)
+    raw = io.BytesIO()
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (19, 37)).save(raw, format="JPEG", exif=exif)
+    ref = await upload(store, raw.getvalue(), mime="image/jpeg")
+    path, = store.commit([ref], owner="owner")
+    assert read_image_dimensions(Path(path)) == (37, 19)
 
 
 async def test_binary_larger_than_websocket_limit_preserves_layout(tmp_path):
@@ -190,7 +204,7 @@ async def test_filename_collision_never_unlinks_existing_file(tmp_path, monkeypa
     assert existing.read_bytes() == b"keep"
 
 
-async def test_committed_paths_persist_and_replay_without_reference_format(tmp_path):
+async def test_committed_paths_persist_as_media_metadata(tmp_path):
     from nanobot.session.manager import SessionManager
 
     store = AttachmentStore(tmp_path / "media")
@@ -205,9 +219,7 @@ async def test_committed_paths_persist_and_replay_without_reference_format(tmp_p
     replay = replay_manager.get_or_create("websocket:binary-upload")
     assert replay.messages[0]["media"] == paths
     assert reference not in str(replay.messages)
-    assert replay.get_history()[0] == {
-        "role": "user", "content": f"look\n[image: {paths[0]}]",
-    }
+    assert replay.get_history()[0] == {"role": "user", "content": "look"}
     store.clear()
     assert Path(paths[0]).exists()
 
